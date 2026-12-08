@@ -136,9 +136,9 @@ def _fetch_nse_snapshot():
 def _save_snapshot_csv(stocks: dict, idx_last: float) -> float:
     with open(CONSTITUENTS_CSV, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(["symbol", "free_float_shares", "source"])
+        w.writerow(["symbol", "free_float_shares", "source", "ref_price"])
         for sym, (ffmc, px) in sorted(stocks.items()):
-            w.writerow([sym, f"{ffmc / px:.3f}", CSV_SOURCE_AUTO])
+            w.writerow([sym, f"{ffmc / px:.3f}", CSV_SOURCE_AUTO, f"{px:.2f}"])
     divisor = sum(v[0] for v in stocks.values()) / idx_last
     _write_divisor_cache(divisor)
     logger.info(f"Nifty50 synth: free-float shares + divisor ({divisor:,.4f}) taken from NSE data "
@@ -174,7 +174,8 @@ def _auto_file_needs_refresh() -> bool:
             first = next(csv.DictReader(fh), None)
         if not first or (first.get("source") or "").strip() != CSV_SOURCE_AUTO:
             return False
-        return time.time() - os.path.getmtime(CONSTITUENTS_CSV) > 86400
+        file_day = datetime.fromtimestamp(os.path.getmtime(CONSTITUENTS_CSV), tz=IST).strftime("%Y-%m-%d")
+        return file_day != _today()
     except Exception:
         return False
 
@@ -204,7 +205,7 @@ def _load_constituents() -> dict:
             if ffs <= 0:
                 missing_ffs = True
                 ffs = 1.0
-            out[fsym] = {"name": name, "ffs": ffs}
+            out[fsym] = {"name": name, "ffs": ffs, "ref": _f(r.get("ref_price"))}
     HAS_FFS = not missing_ffs
     if len(out) != 50:
         logger.warning(f"Constituents file has {len(out)} stocks, expected 50.")
@@ -221,9 +222,18 @@ class SyntheticNifty:
         self.ask = {s: 0.0 for s in constituents}
         self.last_side = {s: 0 for s in constituents}
         self.seen = set()
+        self.ticked = set()                # stocks that really sent a Fyers message (for diagnostics)
         self.weighted_sum = 0.0
         self.updates = 0
         self.index_ref = 0.0
+        # Seed every stock with the price from the NSE snapshot (what NSE itself uses for a stock that has not
+        # traded yet), so the synthetic index is valid from the first trade and never waits for all 50 stocks.
+        if HAS_FFS:
+            for sym, v in constituents.items():
+                if v.get("ref", 0) > 0:
+                    self.ltp[sym] = v["ref"]
+                    self.weighted_sum += v["ffs"] * v["ref"]
+                    self.seen.add(sym)
         self.divisor = FIXED_DIVISOR or self._load_cached_divisor()
         self.ask_turnover = 0.0
         self.bid_turnover = 0.0
@@ -293,6 +303,7 @@ class SyntheticNifty:
         if a > 0:
             self.ask[sym] = a
 
+        self.ticked.add(sym)
         first = sym not in self.seen
         prev_px = self.ltp[sym]
         self.weighted_sum += self.c[sym]["ffs"] * (px - prev_px)     # O(1) index update, same step as the tick
@@ -468,6 +479,8 @@ def on_tick(message: dict):
 def stats() -> str:
     if _engine is None:
         return "nifty50 synth disabled"
-    return (f"nifty50 synth: stocks={len(_engine.seen)}/50 divisor={_engine.divisor:.4f} "
+    waiting = [_constituents[x]["name"] for x in _constituents if x not in _engine.ticked]
+    wait_txt = f" NO FEED YET for {len(waiting)}: {','.join(waiting[:12])}" if waiting else ""
+    return (f"nifty50 synth: ticked={len(_engine.ticked)}/{len(_constituents)} divisor={_engine.divisor:.4f} "
             f"synthetic={_engine.index_price():.2f} official={_engine.index_ref:.2f} outputs={'+'.join(sorted(OUTPUTS))} rows={_engine.rows} "
-            f"askT={_engine.ask_turnover:,.0f} bidT={_engine.bid_turnover:,.0f}")
+            f"askT={_engine.ask_turnover:,.0f} bidT={_engine.bid_turnover:,.0f}{wait_txt}")
