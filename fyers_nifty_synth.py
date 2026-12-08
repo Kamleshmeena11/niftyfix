@@ -21,14 +21,16 @@ Environment (all optional except the constituents file):
     NIFTY50_PREV_CLOSE          previous close of Nifty 50 -> divisor from the stocks' prev_close_price (best), else
                               the first live tick of NSE:NIFTY50-INDEX (subscribed for calibration only)
     NIFTY50_TURNOVER_UNIT     divide rupee turnover by this in RawData.csv (default 1)
-    NIFTY50_PRICE_MODE        "synthetic" (default, built from the 50 stocks) or "official" (exact NSE price)
-    NIFTY50_LABEL             default "nifty50"
+    NIFTY50_OUTPUTS           default "synthetic,official" (both, saved in different folders); or just one of them
+    NIFTY50_LABEL             folder/label of the SYNTHETIC rows, default "nifty50"
+    NIFTY50_OFFICIAL_LABEL    folder/label of the OFFICIAL rows, default "nifty50_official"
 """
 import csv
 import json
 import logging
 import os
 import time
+from contextlib import ExitStack
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -43,18 +45,23 @@ logger = logging.getLogger("nifty50_synth")
 IST = ZoneInfo("Asia/Kolkata")
 
 CONSTITUENTS_CSV = os.environ.get("NIFTY50_CONSTITUENTS_CSV", "nifty50_constituents.csv")
-LABEL = os.environ.get("NIFTY50_LABEL", "nifty50")
+LABEL = os.environ.get("NIFTY50_LABEL", "nifty50")                              # SYNTHETIC price rows -> data/<LABEL>/
+OFFICIAL_LABEL = os.environ.get("NIFTY50_OFFICIAL_LABEL", "nifty50_official")   # OFFICIAL price rows  -> data/<OFFICIAL_LABEL>/
 FIXED_DIVISOR = float(os.environ.get("NIFTY50_DIVISOR", "0") or 0)
 PREV_CLOSE = float(os.environ.get("NIFTY50_PREV_CLOSE", "0") or 0)
 TURNOVER_UNIT = float(os.environ.get("NIFTY50_TURNOVER_UNIT", "1") or 1)
-# "synthetic" (default): Price column = computed from the 50 stocks on every tick (same step as the turnover).
-# "official": Price column = the live official Nifty 50 value from Fyers (NSE:NIFTY50-INDEX), so it
-#                         matches NSE exactly. Turnover + buy/sell still come from the 50 stocks' trades.
+# Which outputs to write (comma list), default BOTH, each into its own folder / GitHub label:
+#   synthetic -> data/<NIFTY50_LABEL>/          Price computed from the 50 stocks on every tick (same step as turnover)
+#   official  -> data/<NIFTY50_OFFICIAL_LABEL>/ Price = live official Nifty 50 value (NSE:NIFTY50-INDEX), exact NSE price
+# Both use the SAME turnover / buy-sell split / timestamps (built from the 50 stocks' trades); only the price differs.
 # GitHub row format for the HTML chart: "raw" (default) = 5-column rows Timestamp;Price;Bid;Ask;Volume (works with
 # the existing HTML; Volume = rupee turnover, ask-side and bid-side turnover as separate rows),
 # "footprint" = 4-column Timestamp;Price;AskTurnover;BidTurnover. Local RawData.csv / Footprint.csv are not affected.
 GH_FORMAT = os.environ.get("NIFTY50_GH_FORMAT", "raw").strip().lower()
-PRICE_MODE = os.environ.get("NIFTY50_PRICE_MODE", "synthetic").strip().lower()
+_legacy = os.environ.get("NIFTY50_PRICE_MODE", "").strip().lower()      # old single-mode setting, still honoured
+OUTPUTS = {x.strip().lower() for x in
+           os.environ.get("NIFTY50_OUTPUTS", _legacy or "synthetic,official").split(",")
+           if x.strip().lower() in ("synthetic", "official")} or {"synthetic", "official"}
 INDEX_SYMBOL = "NSE:NIFTY50-INDEX"     # used only for divisor calibration
 BASE_DIR = "data"
 RAW_HEADER = "Timestamp;Price;Bid;Ask;Volume"
@@ -308,11 +315,10 @@ class SyntheticNifty:
         dv = cv - pv
         if dv <= 0:
             return
-        if PRICE_MODE == "official":
-            if self.index_ref <= 0:
-                return                                # wait for the first official index tick
-        elif not (self.ready() and self.divisor):
-            return
+        synth_ok = "synthetic" in OUTPUTS and HAS_FFS and self.ready() and self.divisor
+        off_ok = "official" in OUTPUTS and self.index_ref > 0
+        if not (synth_ok or off_ok):
+            return                                    # no price source ready yet
         ltq = _f(m.get("last_traded_qty"))
         qty = ltq if 0 < ltq < dv else dv                             # last print, exact price
         missed = dv - qty                                             # traded between snapshots
@@ -359,9 +365,17 @@ class SyntheticNifty:
         return f"{now.strftime('%Y%m%d %H%M%S')} {micros * 10:07d}"
 
     def _write(self, sym, stock_px, qty, side, turnover, row_ask, row_bid):
-        synth = round(self.index_price(), 2)
-        official = self.index_ref
-        idx = official if (PRICE_MODE == "official" and official > 0) else synth
+        synth_val = round(self.index_price(), 2) if (HAS_FFS and self.divisor and self.ready()) else 0.0
+        off_val = self.index_ref
+
+        # (folder label, price) for every enabled output that has a price right now
+        targets = []
+        if "synthetic" in OUTPUTS and synth_val > 0:
+            targets.append((LABEL, synth_val))
+        if "official" in OUTPUTS and off_val > 0:
+            targets.append((OFFICIAL_LABEL, off_val))
+        if not targets:
+            return
 
         # 5-column rows in the same layout as your other instruments (Timestamp;Price;Bid;Ask;Volume):
         # one row for the ASK-side turnover of this trade and/or one for the BID-side turnover. Bid/Ask are
@@ -374,57 +388,71 @@ class SyntheticNifty:
         if not parts:
             parts = [(side, turnover)]
 
-        d = os.path.join(BASE_DIR, LABEL)
-        os.makedirs(d, exist_ok=True)
-        raw = os.path.join(d, "RawData.csv")
-        new = not os.path.exists(raw) or os.path.getsize(raw) == 0
         first_ts = None
-        with open(raw, "a", encoding="utf-8") as fh:
-            if new:
-                fh.write(RAW_HEADER + "\n")
+        with ExitStack() as stack:
+            files = []
+            for label, price in targets:
+                d = os.path.join(BASE_DIR, label)
+                os.makedirs(d, exist_ok=True)
+                raw = os.path.join(d, "RawData.csv")
+                new = not os.path.exists(raw) or os.path.getsize(raw) == 0
+                fh = stack.enter_context(open(raw, "a", encoding="utf-8"))
+                if new:
+                    fh.write(RAW_HEADER + "\n")
+                files.append((label, price, fh))
             for pside, amount in parts:
-                ts = self._stamp()
+                ts = self._stamp()                      # one timestamp, used for BOTH outputs
                 first_ts = first_ts or ts
-                bid, ask = (idx - MIN_SPREAD, idx) if pside > 0 else (idx, idx + MIN_SPREAD)
-                raw_line = (f"{ts};{_num(idx)};{_num(round(bid, 2))};{_num(round(ask, 2))};"
-                            f"{_num(round(amount / TURNOVER_UNIT, 2))}")
-                fh.write(raw_line + "\n")
-                if ghticks is not None and GH_FORMAT != "footprint":
-                    ghticks.publish_tick(LABEL, raw_line)
+                vol = _num(round(amount / TURNOVER_UNIT, 2))
+                for label, price, fh in files:
+                    bid, ask = (price - MIN_SPREAD, price) if pside > 0 else (price, price + MIN_SPREAD)
+                    raw_line = f"{ts};{_num(price)};{_num(round(bid, 2))};{_num(round(ask, 2))};{vol}"
+                    fh.write(raw_line + "\n")
+                    if ghticks is not None and GH_FORMAT != "footprint":
+                        ghticks.publish_tick(label, raw_line)
         if ghticks is not None and GH_FORMAT == "footprint":
             # optional 4-column GitHub row: Timestamp;Price;AskTurnover;BidTurnover (this trade only)
-            ghticks.publish_tick(LABEL, f"{first_ts};{_num(idx)};{_num(round(row_ask / TURNOVER_UNIT, 2))};"
-                                        f"{_num(round(row_bid / TURNOVER_UNIT, 2))}")
+            for label, price in targets:
+                ghticks.publish_tick(label, f"{first_ts};{_num(price)};{_num(round(row_ask / TURNOVER_UNIT, 2))};"
+                                            f"{_num(round(row_bid / TURNOVER_UNIT, 2))}")
 
+        # one Footprint.csv (cumulative totals + both index values for comparison), in the first output's folder
+        d = os.path.join(BASE_DIR, FOOTPRINT_LABEL)
+        os.makedirs(d, exist_ok=True)
         fp = os.path.join(d, "Footprint.csv")
         new = not os.path.exists(fp) or os.path.getsize(fp) == 0
         with open(fp, "a", encoding="utf-8") as fh:
             if new:
                 fh.write(FP_HEADER + "\n")
             fh.write(";".join([
-                first_ts, _num(idx), self.c[sym]["name"], _num(stock_px), _num(qty),
+                first_ts, _num(targets[0][1]), self.c[sym]["name"], _num(stock_px), _num(qty),
                 "ASK" if side > 0 else "BID", _num(round(turnover, 2)),
                 _num(round(self.ask_turnover, 2)), _num(round(self.bid_turnover, 2)),
                 _num(round(self.ask_turnover - self.bid_turnover, 2)),
-                _num(synth), _num(official),
+                _num(synth_val), _num(off_val),
             ]) + "\n")
         self.rows += 1
 
 
 # ---------- module-level wiring used by the collector ----------
 _constituents = _load_constituents()
-if _constituents and not HAS_FFS and PRICE_MODE != "official":
+if _constituents and not HAS_FFS and "synthetic" in OUTPUTS:
     logger.warning("Nifty50 synth: no free_float_shares available (NSE data could not be read and the constituents "
-                   "file has none) -> falling back to the official index price. Commit nifty50_constituents.csv "
-                   "with symbol,free_float_shares to use synthetic mode.")
-    PRICE_MODE = "official"
+                   "file has none) -> the SYNTHETIC output is switched off, OFFICIAL continues. Commit "
+                   "nifty50_constituents.csv with symbol,free_float_shares to get the synthetic output.")
+    OUTPUTS.discard("synthetic")
+    OUTPUTS.add("official")
 _engine = SyntheticNifty(_constituents) if _constituents else None
 ENABLED = _engine is not None
+
+# folders (GitHub labels) that receive RawData.csv rows, and the folder that holds Footprint.csv
+LABELS = ([LABEL] if "synthetic" in OUTPUTS else []) + ([OFFICIAL_LABEL] if "official" in OUTPUTS else [])
+FOOTPRINT_LABEL = LABELS[0] if LABELS else LABEL
 
 # symbols to ADD to your existing SymbolUpdate subscription
 SYMBOLS = list(_constituents.keys())
 if ENABLED:
-    SYMBOLS.append(INDEX_SYMBOL)     # official value is logged next to the synthetic one, and used as calibration fallback
+    SYMBOLS.append(INDEX_SYMBOL)     # official price output + comparison column + calibration fallback
 
 
 def on_tick(message: dict):
@@ -441,5 +469,5 @@ def stats() -> str:
     if _engine is None:
         return "nifty50 synth disabled"
     return (f"nifty50 synth: stocks={len(_engine.seen)}/50 divisor={_engine.divisor:.4f} "
-            f"synthetic={_engine.index_price():.2f} official={_engine.index_ref:.2f} mode={PRICE_MODE} rows={_engine.rows} "
+            f"synthetic={_engine.index_price():.2f} official={_engine.index_ref:.2f} outputs={'+'.join(sorted(OUTPUTS))} rows={_engine.rows} "
             f"askT={_engine.ask_turnover:,.0f} bidT={_engine.bid_turnover:,.0f}")
