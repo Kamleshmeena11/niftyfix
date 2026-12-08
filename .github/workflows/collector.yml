@@ -5,6 +5,12 @@ on:
   # schedule:
   #   - cron: "30 3 * * 1-5"
 
+# Only ONE collector may run at a time. Two runs at once both upload the same Drive files (rate limit errors and
+# overwritten data). A newly started run cancels the older one.
+concurrency:
+  group: nifty-collector
+  cancel-in-progress: true
+
 # Needed so GITHUB_TOKEN is allowed to push the data backup commits that
 # collector.py / github_tick_publisher.py make through the GitHub API.
 permissions:
@@ -47,6 +53,10 @@ jobs:
           # Drive's per-user rate limit (userRateLimitExceeded) is hit when many files re-upload every 10 s.
           DRIVE_SYNC_INTERVAL_SECONDS: "60"
           BN_DRIVE_SYNC_INTERVAL_SECONDS: "120"
+          # Files bigger than this (MB) are re-uploaded at most this often (seconds). tcs/RawData.csv and
+          # tcs/Level2.csv are several GB, far too big to re-send every minute.
+          DRIVE_BIG_FILE_MB: "500"
+          DRIVE_BIG_FILE_INTERVAL_SECONDS: "1800"
 
           # --- GitHub backup + tick files for the HTML chart ---
           # GITHUB_REPOSITORY is set automatically by Actions; the token needs the
@@ -86,6 +96,8 @@ jobs:
           path: |
             data/**/*.csv
             data/*.csv
+            !data/tcs/RawData.csv
+            !data/tcs/Level2.csv
             nifty50_constituents.csv
           retention-days: 30
           if-no-files-found: warn
