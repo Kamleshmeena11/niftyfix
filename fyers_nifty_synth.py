@@ -90,6 +90,8 @@ _NSE_HEADERS = {
                   "Chrome/124.0 Safari/537.36",
     "Accept": "application/json,text/csv,*/*", "Accept-Language": "en-US,en;q=0.9",
 }
+FAIL_REASON = ""      # last reason the NSE free-float data could not be read (shown by status())
+SYN_OFF_REASON = ""   # why the synthetic output is off
 HAS_FFS = True        # False when no free_float_shares are available -> synthetic price impossible
 SEED_OK = False       # True only when the file was built from today's NSE snapshot (reference prices are current)
 CSV_SOURCE_AUTO = "nse_api"
@@ -106,30 +108,48 @@ def _write_divisor_cache(divisor: float):
         json.dump({"date": _today(), "divisor": divisor}, fh)
 
 
+def _pick(row: dict, keys) -> float:
+    for k in keys:
+        v = _f(row.get(k))
+        if v > 0:
+            return v
+    return 0.0
+
+
 def _fetch_nse_snapshot():
     """One consistent snapshot of NSE's Nifty 50 data: each stock's free-float market cap (ffmc) and last
     price, plus the index value. From it:  free_float_shares = ffmc / last price
                                            divisor           = SUM(ffmc) / index value
     Needs NSE's website cookies, so it first loads the home page. Cloud IPs are sometimes blocked."""
+    global FAIL_REASON
     try:
         sess = requests.Session()
         sess.headers.update(_NSE_HEADERS)
         sess.get("https://www.nseindia.com/", timeout=20)
         r = sess.get(NSE_API_URL, timeout=30, headers={"Referer": "https://www.nseindia.com/market-data/live-equity-market"})
-        r.raise_for_status()
+        if r.status_code != 200:
+            raise RuntimeError(f"NSE answered HTTP {r.status_code} (blocked for this IP?): {r.text[:120]!r}")
+        try:
+            data = r.json().get("data", [])
+        except ValueError:
+            raise RuntimeError(f"NSE did not return JSON (blocked?): {r.text[:120]!r}")
         idx_last, stocks = 0.0, {}
-        for row in r.json().get("data", []):
+        for row in data:
             sym = (row.get("symbol") or "").strip().upper()
             if sym in ("NIFTY 50", "NIFTY50"):
-                idx_last = _f(row.get("last")) or _f(row.get("lastPrice"))
+                idx_last = _pick(row, ("last", "lastPrice", "ltp"))
                 continue
-            ffmc, px = _f(row.get("ffmc")), _f(row.get("lastPrice"))
+            ffmc = _pick(row, ("ffmc", "freeFloatMarketCap", "ffmcap"))
+            px = _pick(row, ("lastPrice", "last", "ltp"))
             if sym and ffmc > 0 and px > 0:
                 stocks[sym] = (ffmc, px)
         if len(stocks) < 45 or idx_last <= 0:
-            raise RuntimeError(f"incomplete snapshot: {len(stocks)} stocks, index={idx_last}")
+            sample = sorted(data[1].keys()) if len(data) > 1 else None
+            raise RuntimeError(f"NSE data incomplete: {len(stocks)} usable stocks of {len(data)} rows, "
+                               f"index={idx_last}; fields of a stock row: {sample}")
         return stocks, idx_last
     except Exception as e:
+        FAIL_REASON = str(e)
         logger.warning(f"Nifty50 synth: could not read NSE free-float data ({e}).")
         return None
 
@@ -213,7 +233,8 @@ def _load_constituents() -> dict:
             if not name:
                 continue
             fsym = r.get("fyers_symbol") or f"NSE:{name}-EQ"
-            ffs = _f(r.get("free_float_shares"))
+            ffs = _f(r.get("free_float_shares") or r.get("free float shares") or r.get("freefloatshares")
+                     or r.get("ffs"))
             if ffs <= 0:
                 missing_ffs = True
                 ffs = 1.0
@@ -460,10 +481,14 @@ class SyntheticNifty:
 
 # ---------- module-level wiring used by the collector ----------
 _constituents = _load_constituents()
+if not _constituents:
+    SYN_OFF_REASON = "no constituents file and the NSE download failed: " + (FAIL_REASON or "see warnings above")
 if _constituents and not HAS_FFS and "synthetic" in OUTPUTS:
     logger.warning("Nifty50 synth: no free_float_shares available (NSE data could not be read and the constituents "
                    "file has none) -> the SYNTHETIC output is switched off, OFFICIAL continues. Commit "
                    "nifty50_constituents.csv with symbol,free_float_shares to get the synthetic output.")
+    SYN_OFF_REASON = ("no free_float_shares in nifty50_constituents.csv and NSE data unreadable: "
+                      + (FAIL_REASON or "no error recorded"))
     OUTPUTS.discard("synthetic")
     OUTPUTS.add("official")
 _engine = SyntheticNifty(_constituents) if _constituents else None
@@ -489,6 +514,18 @@ def on_tick(message: dict):
         logger.error(f"Nifty50 synth error: {e}")
 
 
+def status() -> str:
+    """One line for the log: is synthetic ON, and if not, exactly why."""
+    if _engine is None:
+        return f"Nifty50: DISABLED - {SYN_OFF_REASON}"
+    if "synthetic" in OUTPUTS:
+        src = "committed/hand-made file" if not SEED_OK else "today's NSE snapshot"
+        return (f"Nifty50: synthetic ON ({len(_constituents)} stocks, shares from {src}, "
+                f"divisor={'known ' + format(_engine.divisor, ',.4f') if _engine.divisor else 'calibrates when all stocks have ticked'})"
+                f" + official {'ON' if 'official' in OUTPUTS else 'off'}")
+    return f"Nifty50: synthetic OFF - {SYN_OFF_REASON or 'not requested'}; official {'ON' if 'official' in OUTPUTS else 'off'}"
+
+
 def stats() -> str:
     if _engine is None:
         return "nifty50 synth disabled"
@@ -497,3 +534,16 @@ def stats() -> str:
     return (f"nifty50 synth: ticked={len(_engine.ticked)}/{len(_constituents)} divisor={_engine.divisor:.4f} "
             f"synthetic={_engine.index_price():.2f} official={_engine.index_ref:.2f} outputs={'+'.join(sorted(OUTPUTS))} rows={_engine.rows} "
             f"askT={_engine.ask_turnover:,.0f} bidT={_engine.bid_turnover:,.0f}{wait_txt}")
+
+
+if __name__ == "__main__":
+    # Quick check you can run before the collector:  python fyers_nifty_synth.py
+    import sys
+    print(status())
+    if _engine is not None:
+        print(f"stocks loaded: {len(_constituents)}  free-float shares known: {HAS_FFS}  divisor: {_engine.divisor}")
+        for k, v in list(_constituents.items())[:3]:
+            print("  ", k, v)
+    if FAIL_REASON:
+        print("NSE read failed:", FAIL_REASON)
+    sys.exit(0 if (_engine is not None and "synthetic" in OUTPUTS) else 1)
