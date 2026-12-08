@@ -98,7 +98,7 @@ GITHUB_SYNC_INTERVAL_SECONDS = int(os.environ.get("GITHUB_SYNC_INTERVAL_SECONDS"
 #                                github_tick_publisher.py in small 5-minute files instead.)
 #   Nifty:      nf_raw, nf_1s   (OFF by default for the same reason)
 #   Reliance:   rel_raw, rel_1s (OFF by default for the same reason)
-#   Nifty 50:   n50_raw, n50_fp (OFF by default for the same reason; chart rows go via github_tick_publisher.py)
+#   Nifty 50:   n50_raw_<label>, n50_fp (OFF by default for the same reason; chart rows go via github_tick_publisher.py)
 GITHUB_SYNC_FILES = {
     f.strip().lower()
     for f in os.environ.get("GITHUB_SYNC_FILES", "raw,level2,1s").split(",")
@@ -124,7 +124,7 @@ FYERS_TOKEN_URL = os.environ.get("FYERS_TOKEN_URL", "https://api-t1.fyers.in/api
 # 3) Nifty 50 futures: Level 1 raw ticks only (RawData.csv), optional 1s bars (same as Bank Nifty)
 # 4) Reliance equity: Level 1 raw ticks only (RawData.csv), optional 1s bars
 # 5) Nifty 50 INDEX (synthetic, see fyers_nifty_synth.py): built from the 50 constituents' ticks,
-#    written to data/nifty50/RawData.csv + Footprint.csv. Separate from the Nifty FUTURES label "nifty".
+#    written to data/nifty50/ (synthetic price) and data/nifty50_official/ (official price). Separate from the Nifty FUTURES label "nifty".
 #
 # Bank Nifty futures symbol format: NSE:BANKNIFTY<YY><MON>FUT, e.g.
 # NSE:BANKNIFTY26DECFUT. Contracts are monthly — UPDATE FYERS_BANKNIFTY_SYMBOL
@@ -1371,8 +1371,9 @@ def build_sync_files() -> list:
         if REL_ONE_SECOND:
             files.append((REL_LABEL, REL_ONE_SECOND_FILENAME, "rel_1s", BN_DRIVE_SYNC_INTERVAL_SECONDS))
     if nifty50.ENABLED:
-        files.append((nifty50.LABEL, RAW_DATA_FILENAME, "n50_raw", BN_DRIVE_SYNC_INTERVAL_SECONDS))
-        files.append((nifty50.LABEL, N50_FOOTPRINT_FILENAME, "n50_fp", BN_DRIVE_SYNC_INTERVAL_SECONDS))
+        for _n50_label in nifty50.LABELS:                 # synthetic and/or official folder
+            files.append((_n50_label, RAW_DATA_FILENAME, f"n50_raw_{_n50_label}", BN_DRIVE_SYNC_INTERVAL_SECONDS))
+        files.append((nifty50.FOOTPRINT_LABEL, N50_FOOTPRINT_FILENAME, "n50_fp", BN_DRIVE_SYNC_INTERVAL_SECONDS))
     return files
 
 
@@ -1673,7 +1674,7 @@ async def main():
            f"{' + 1s bars' if REL_ONE_SECOND else ''}"
            f"{' + ~estimate rows (est_at=' + BN_EST_AT + ', tick=' + str(BN_TICK_SIZE) + ')' if BN_EST_ENABLED else ''}"
            if REL_ENABLED else " | Reliance disabled")
-        + (f" | Nifty 50 index synthetic ({len(nifty50.SYMBOLS)} symbols, price mode={nifty50.PRICE_MODE}, "
+        + (f" | Nifty 50 index synthetic ({len(nifty50.SYMBOLS)} symbols, outputs={'+'.join(nifty50.LABELS)}, "
            f"GitHub rows={nifty50.GH_FORMAT})"
            if nifty50.ENABLED else " | Nifty 50 index disabled (no constituents file)")
     )
