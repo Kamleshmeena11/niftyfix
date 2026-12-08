@@ -49,9 +49,10 @@ TURNOVER_UNIT = float(os.environ.get("NIFTY50_TURNOVER_UNIT", "1") or 1)
 # "official"  (default): Price column = the live official Nifty 50 value from Fyers (NSE:NIFTY50-INDEX), so it
 #                         matches NSE exactly. Turnover + buy/sell still come from the 50 stocks' trades.
 # "synthetic": Price column = computed from the 50 stocks (may differ slightly from NSE).
-# GitHub row format for the HTML chart: "footprint" (default) = Timestamp;Price;AskTurnover;BidTurnover,
-# "raw" = the 5-column RawData.csv row. Local RawData.csv / Footprint.csv are not affected.
-GH_FORMAT = os.environ.get("NIFTY50_GH_FORMAT", "footprint").strip().lower()
+# GitHub row format for the HTML chart: "raw" (default) = 5-column rows Timestamp;Price;Bid;Ask;Volume (works with
+# the existing HTML; Volume = rupee turnover, ask-side and bid-side turnover as separate rows),
+# "footprint" = 4-column Timestamp;Price;AskTurnover;BidTurnover. Local RawData.csv / Footprint.csv are not affected.
+GH_FORMAT = os.environ.get("NIFTY50_GH_FORMAT", "raw").strip().lower()
 PRICE_MODE = os.environ.get("NIFTY50_PRICE_MODE", "official").strip().lower()
 INDEX_SYMBOL = "NSE:NIFTY50-INDEX"     # used only for divisor calibration
 BASE_DIR = "data"
@@ -294,36 +295,51 @@ class SyntheticNifty:
         self._write(sym, px, qty + missed, side, turnover, row_ask, row_bid)
 
     # ---------- output ----------
-    def _write(self, sym, stock_px, qty, side, turnover, row_ask, row_bid):
-        synth = round(self.index_price(), 2)
-        official = self.index_ref
-        idx = official if (PRICE_MODE == "official" and official > 0) else synth
+    def _stamp(self):
         now = datetime.now(IST)
         sec, micros = int(now.timestamp()), now.microsecond
         if sec == self.last_ts[0] and micros <= self.last_ts[1]:
             micros = min(self.last_ts[1] + 1, 999_999)
         self.last_ts = (sec, micros)
-        ts = f"{now.strftime('%Y%m%d %H%M%S')} {micros * 10:07d}"
+        return f"{now.strftime('%Y%m%d %H%M%S')} {micros * 10:07d}"
 
-        # bid/ask set so the chart rule (price>=ask buy, price<=bid sell) matches the side decided above
-        bid, ask = (idx - MIN_SPREAD, idx) if side > 0 else (idx, idx + MIN_SPREAD)
-        raw_line = f"{ts};{_num(idx)};{_num(round(bid, 2))};{_num(round(ask, 2))};{_num(round(turnover / TURNOVER_UNIT, 2))}"
+    def _write(self, sym, stock_px, qty, side, turnover, row_ask, row_bid):
+        synth = round(self.index_price(), 2)
+        official = self.index_ref
+        idx = official if (PRICE_MODE == "official" and official > 0) else synth
+
+        # 5-column rows in the same layout as your other instruments (Timestamp;Price;Bid;Ask;Volume):
+        # one row for the ASK-side turnover of this trade and/or one for the BID-side turnover. Bid/Ask are
+        # set so the chart rule (price >= ask = buy, price <= bid = sell) classifies each row correctly.
+        parts = []
+        if row_ask > 0:
+            parts.append((1, row_ask))
+        if row_bid > 0:
+            parts.append((-1, row_bid))
+        if not parts:
+            parts = [(side, turnover)]
 
         d = os.path.join(BASE_DIR, LABEL)
         os.makedirs(d, exist_ok=True)
         raw = os.path.join(d, "RawData.csv")
         new = not os.path.exists(raw) or os.path.getsize(raw) == 0
+        first_ts = None
         with open(raw, "a", encoding="utf-8") as fh:
             if new:
                 fh.write(RAW_HEADER + "\n")
-            fh.write(raw_line + "\n")
-        if ghticks is not None:
-            if GH_FORMAT == "footprint":
-                # GitHub row: Timestamp;Price;AskTurnover;BidTurnover  (rupees / TURNOVER_UNIT, this trade only)
-                ghticks.publish_tick(LABEL, f"{ts};{_num(idx)};{_num(round(row_ask / TURNOVER_UNIT, 2))};"
-                                            f"{_num(round(row_bid / TURNOVER_UNIT, 2))}")
-            else:
-                ghticks.publish_tick(LABEL, raw_line)
+            for pside, amount in parts:
+                ts = self._stamp()
+                first_ts = first_ts or ts
+                bid, ask = (idx - MIN_SPREAD, idx) if pside > 0 else (idx, idx + MIN_SPREAD)
+                raw_line = (f"{ts};{_num(idx)};{_num(round(bid, 2))};{_num(round(ask, 2))};"
+                            f"{_num(round(amount / TURNOVER_UNIT, 2))}")
+                fh.write(raw_line + "\n")
+                if ghticks is not None and GH_FORMAT != "footprint":
+                    ghticks.publish_tick(LABEL, raw_line)
+        if ghticks is not None and GH_FORMAT == "footprint":
+            # optional 4-column GitHub row: Timestamp;Price;AskTurnover;BidTurnover (this trade only)
+            ghticks.publish_tick(LABEL, f"{first_ts};{_num(idx)};{_num(round(row_ask / TURNOVER_UNIT, 2))};"
+                                        f"{_num(round(row_bid / TURNOVER_UNIT, 2))}")
 
         fp = os.path.join(d, "Footprint.csv")
         new = not os.path.exists(fp) or os.path.getsize(fp) == 0
@@ -331,7 +347,7 @@ class SyntheticNifty:
             if new:
                 fh.write(FP_HEADER + "\n")
             fh.write(";".join([
-                ts, _num(idx), self.c[sym]["name"], _num(stock_px), _num(qty),
+                first_ts, _num(idx), self.c[sym]["name"], _num(stock_px), _num(qty),
                 "ASK" if side > 0 else "BID", _num(round(turnover, 2)),
                 _num(round(self.ask_turnover, 2)), _num(round(self.bid_turnover, 2)),
                 _num(round(self.ask_turnover - self.bid_turnover, 2)),
