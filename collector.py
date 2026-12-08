@@ -26,6 +26,7 @@ except ImportError:
 # Google Drive
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+from googleapiclient.errors import HttpError
 from google.oauth2.credentials import Credentials
 
 # GitHub tick publisher (Bank Nifty, Nifty, Reliance & Nifty 50 ticks -> data/<label>/ticks/<date>/<HHMM>.csv, read by the HTML chart)
@@ -224,8 +225,8 @@ ONE_SECOND_BUFFER_SECONDS = int(os.environ.get("FYERS_1S_BUFFER_SECONDS", "2"))
 
 # Drive sync cadence (seconds). Each sync re-uploads the whole file, and the
 # Bank Nifty / Nifty / Reliance / Nifty 50 tick files grow faster than TCS, so they sync less often.
-DRIVE_SYNC_INTERVAL_SECONDS = int(os.environ.get("DRIVE_SYNC_INTERVAL_SECONDS", "10"))
-BN_DRIVE_SYNC_INTERVAL_SECONDS = int(os.environ.get("BN_DRIVE_SYNC_INTERVAL_SECONDS", "30"))
+DRIVE_SYNC_INTERVAL_SECONDS = int(os.environ.get("DRIVE_SYNC_INTERVAL_SECONDS", "30"))
+BN_DRIVE_SYNC_INTERVAL_SECONDS = int(os.environ.get("BN_DRIVE_SYNC_INTERVAL_SECONDS", "60"))
 
 # Per-instrument config, keyed by Fyers symbol.
 INSTRUMENTS = {
@@ -1100,55 +1101,100 @@ def _drive_configured() -> bool:
     return all([GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN])
 
 
+_drive_service = None          # one shared client (building it every upload costs extra API calls)
+_drive_folder_ids = {}         # (name, parent_id) -> folder id
+_drive_file_ids = {}           # (folder_name, filename) -> file id
+
+
 def _get_drive_service():
-    creds = Credentials(
-        token=None,
-        refresh_token=GOOGLE_REFRESH_TOKEN,
-        token_uri="https://oauth2.googleapis.com/token",
-        client_id=GOOGLE_CLIENT_ID,
-        client_secret=GOOGLE_CLIENT_SECRET
-    )
-    return build("drive", "v3", credentials=creds)
+    global _drive_service
+    if _drive_service is None:
+        creds = Credentials(
+            token=None,
+            refresh_token=GOOGLE_REFRESH_TOKEN,
+            token_uri="https://oauth2.googleapis.com/token",
+            client_id=GOOGLE_CLIENT_ID,
+            client_secret=GOOGLE_CLIENT_SECRET
+        )
+        _drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
+    return _drive_service
 
 
 def get_or_create_drive_folder(service, name: str, parent_id: str = None) -> str:
+    cached = _drive_folder_ids.get((name, parent_id))
+    if cached:
+        return cached
     query = f"mimeType = 'application/vnd.google-apps.folder' and name = '{name}' and trashed = false"
     if parent_id:
         query += f" and '{parent_id}' in parents"
     results = service.files().list(q=query, fields="files(id)").execute()
     folders = results.get("files", [])
     if folders:
+        _drive_folder_ids[(name, parent_id)] = folders[0]["id"]
         return folders[0]["id"]
 
     metadata = {"name": name, "mimeType": "application/vnd.google-apps.folder"}
     if parent_id:
         metadata["parents"] = [parent_id]
     folder = service.files().create(body=metadata, fields="id").execute()
+    _drive_folder_ids[(name, parent_id)] = folder["id"]
     return folder["id"]
+
+
+def _is_rate_limit(e: Exception) -> bool:
+    text = str(e)
+    return isinstance(e, HttpError) and (
+        getattr(getattr(e, "resp", None), "status", 0) in (403, 429)
+        and ("rateLimit" in text or "Rate Limit" in text or "rate limit" in text or "quota" in text.lower())
+    )
 
 
 def upload_file_to_drive(local_path: str, drive_filename: str, folder_name: str):
     """Uploads/updates a single file inside ONE Drive folder named `folder_name`
     at Drive root. REPLACES the Drive copy with local_path's content — safe
     because main() seeds local_path from Drive/GitHub first, so it always
-    holds "old + new"."""
+    holds "old + new".
+
+    Uses ONE shared Drive client and remembers folder/file ids, so a normal upload is a single API call
+    (before: 4-5 calls per upload, which tripped userRateLimitExceeded). A rate-limit answer is retried with a
+    growing pause instead of being dropped."""
     if not os.path.exists(local_path) or not _drive_configured():
         return
-    try:
-        service = _get_drive_service()
-        parent_id = get_or_create_drive_folder(service, folder_name)
-
-        query = f"name = '{drive_filename}' and trashed = false and '{parent_id}' in parents"
-        results = service.files().list(q=query, fields="files(id)").execute()
-        files = results.get("files", [])
-        media = MediaFileUpload(local_path, mimetype="text/csv", resumable=True)
-
-        if files:
-            service.files().update(fileId=files[0]["id"], media_body=media).execute()
-        else:
-            service.files().create(body={"name": drive_filename, "parents": [parent_id]}, media_body=media).execute()
-    except Exception as e:
-        logger.error(f"Google Drive Upload Error ({folder_name}/{drive_filename}): {e}")
+    key = (folder_name, drive_filename)
+    for attempt in range(1, 5):
+        try:
+            service = _get_drive_service()
+            parent_id = get_or_create_drive_folder(service, folder_name)
+            file_id = _drive_file_ids.get(key)
+            if file_id is None:
+                query = f"name = '{drive_filename}' and trashed = false and '{parent_id}' in parents"
+                found = service.files().list(q=query, fields="files(id)").execute().get("files", [])
+                if found:
+                    file_id = found[0]["id"]
+            size = os.path.getsize(local_path)
+            media = MediaFileUpload(local_path, mimetype="text/csv", resumable=size > 4 * 1024 * 1024)
+            if file_id:
+                service.files().update(fileId=file_id, media_body=media).execute()
+            else:
+                created = service.files().create(
+                    body={"name": drive_filename, "parents": [parent_id]}, media_body=media, fields="id"
+                ).execute()
+                file_id = created["id"]
+            _drive_file_ids[key] = file_id
+            return
+        except Exception as e:
+            if _is_rate_limit(e) and attempt < 4:
+                pause = 5 * attempt
+                logger.warning(f"Drive rate limit on {folder_name}/{drive_filename} — retrying in {pause}s "
+                               f"(attempt {attempt}/4).")
+                time.sleep(pause)
+                continue
+            if isinstance(e, HttpError) and getattr(getattr(e, "resp", None), "status", 0) == 404 and attempt < 4:
+                _drive_file_ids.pop(key, None)                    # remembered id is gone: look it up again
+                _drive_folder_ids.pop((folder_name, None), None)
+                continue
+            logger.error(f"Google Drive Upload Error ({folder_name}/{drive_filename}): {e}")
+            return
 
 
 def download_file_from_drive(local_path: str, drive_filename: str, folder_name: str) -> bool:
