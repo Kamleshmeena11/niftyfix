@@ -43,6 +43,11 @@ jobs:
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
 
+          # --- Drive upload pacing ---
+          # Drive's per-user rate limit (userRateLimitExceeded) is hit when many files re-upload every 10 s.
+          DRIVE_SYNC_INTERVAL_SECONDS: "60"
+          BN_DRIVE_SYNC_INTERVAL_SECONDS: "120"
+
           # --- GitHub backup + tick files for the HTML chart ---
           # GITHUB_REPOSITORY is set automatically by Actions; the token needs the
           # "permissions: contents: write" above.
