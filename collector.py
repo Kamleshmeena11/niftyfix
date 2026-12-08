@@ -227,6 +227,11 @@ ONE_SECOND_BUFFER_SECONDS = int(os.environ.get("FYERS_1S_BUFFER_SECONDS", "2"))
 # Bank Nifty / Nifty / Reliance / Nifty 50 tick files grow faster than TCS, so they sync less often.
 DRIVE_SYNC_INTERVAL_SECONDS = int(os.environ.get("DRIVE_SYNC_INTERVAL_SECONDS", "30"))
 BN_DRIVE_SYNC_INTERVAL_SECONDS = int(os.environ.get("BN_DRIVE_SYNC_INTERVAL_SECONDS", "60"))
+# Every Drive sync re-uploads the WHOLE file. Multi-GB files (e.g. tcs/RawData.csv, tcs/Level2.csv once history has
+# piled up) cannot be re-sent every 30 s: the upload takes longer than the interval and trips Drive's rate limit.
+# Files above DRIVE_BIG_FILE_MB are therefore uploaded at most every DRIVE_BIG_FILE_INTERVAL_SECONDS, once, no retries.
+DRIVE_BIG_FILE_MB = float(os.environ.get("DRIVE_BIG_FILE_MB", "500"))
+DRIVE_BIG_FILE_INTERVAL_SECONDS = int(os.environ.get("DRIVE_BIG_FILE_INTERVAL_SECONDS", "1800"))
 
 # Per-instrument config, keyed by Fyers symbol.
 INSTRUMENTS = {
@@ -1161,7 +1166,9 @@ def upload_file_to_drive(local_path: str, drive_filename: str, folder_name: str)
     if not os.path.exists(local_path) or not _drive_configured():
         return
     key = (folder_name, drive_filename)
-    for attempt in range(1, 5):
+    big = os.path.getsize(local_path) > DRIVE_BIG_FILE_MB * 1024 * 1024
+    max_attempts = 1 if big else 4          # never re-send a multi-GB file several times in a row
+    for attempt in range(1, max_attempts + 1):
         try:
             service = _get_drive_service()
             parent_id = get_or_create_drive_folder(service, folder_name)
@@ -1183,13 +1190,13 @@ def upload_file_to_drive(local_path: str, drive_filename: str, folder_name: str)
             _drive_file_ids[key] = file_id
             return
         except Exception as e:
-            if _is_rate_limit(e) and attempt < 4:
+            if _is_rate_limit(e) and attempt < max_attempts:
                 pause = 5 * attempt
                 logger.warning(f"Drive rate limit on {folder_name}/{drive_filename} — retrying in {pause}s "
                                f"(attempt {attempt}/4).")
                 time.sleep(pause)
                 continue
-            if isinstance(e, HttpError) and getattr(getattr(e, "resp", None), "status", 0) == 404 and attempt < 4:
+            if isinstance(e, HttpError) and getattr(getattr(e, "resp", None), "status", 0) == 404 and attempt < max_attempts:
                 _drive_file_ids.pop(key, None)                    # remembered id is gone: look it up again
                 _drive_folder_ids.pop((folder_name, None), None)
                 continue
@@ -1436,6 +1443,13 @@ async def cloud_sync_loop():
     last_drive_size = {}      # (label, filename) -> bytes at last upload
     last_github_sync = 0.0
 
+    # Files restored from Drive at start-up are already identical on Drive: do not send them straight back.
+    for label, filename, _gh_key, _interval in sync_files:
+        p0 = os.path.join(BASE_DATA_DIR, label, filename)
+        if os.path.exists(p0):
+            last_drive_size[(label, filename)] = os.path.getsize(p0)
+            last_drive_sync[(label, filename)] = time.time()
+
     while True:
         await asyncio.sleep(10)
 
@@ -1444,9 +1458,11 @@ async def cloud_sync_loop():
             path = os.path.join(BASE_DATA_DIR, label, filename)
             if not os.path.exists(path):
                 continue
+            size = os.path.getsize(path)
+            if size > DRIVE_BIG_FILE_MB * 1024 * 1024:
+                interval = max(interval, DRIVE_BIG_FILE_INTERVAL_SECONDS)
             if (time.time() - last_drive_sync.get(key, 0.0)) < interval:
                 continue
-            size = os.path.getsize(path)
             if size == last_drive_size.get(key):
                 continue  # nothing new since last upload
             last_drive_sync[key] = time.time()
