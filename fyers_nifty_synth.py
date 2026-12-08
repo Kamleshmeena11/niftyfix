@@ -92,9 +92,12 @@ _NSE_HEADERS = {
 }
 FAIL_REASON = ""      # last reason the NSE free-float data could not be read (shown by status())
 SYN_OFF_REASON = ""   # why the synthetic output is off
+SHARES_SOURCE = "committed/hand-made file"
 HAS_FFS = True        # False when no free_float_shares are available -> synthetic price impossible
 SEED_OK = False       # True only when the file was built from today's NSE snapshot (reference prices are current)
-CSV_SOURCE_AUTO = "nse_api"
+CSV_SOURCE_AUTO = "nse_api"        # bulk snapshot: seeds + divisor are exact and cached
+CSV_SOURCE_QUOTE = "nse_quote"     # per-stock fallback: shares only, divisor is calibrated from the live index
+AUTO_SOURCES = (CSV_SOURCE_AUTO, CSV_SOURCE_QUOTE)
 
 
 def _today() -> str:
@@ -167,8 +170,9 @@ def _save_snapshot_csv(stocks: dict, idx_last: float) -> float:
     return divisor
 
 
-def _download_symbols_only() -> bool:
-    """Fallback: NSE's official constituent list (symbols only, no free-float shares)."""
+def _nifty50_symbols():
+    """NSE's official constituent list (symbols only). This archive host normally answers cloud IPs."""
+    global FAIL_REASON
     try:
         r = requests.get(NSE_LIST_URL, timeout=30, headers={**_NSE_HEADERS, "Referer": "https://www.nseindia.com/"})
         r.raise_for_status()
@@ -176,23 +180,101 @@ def _download_symbols_only() -> bool:
         syms = [x for x in syms if x]
         if len(syms) < 45:
             raise RuntimeError(f"only {len(syms)} symbols in downloaded list")
-        with open(CONSTITUENTS_CSV, "w", newline="", encoding="utf-8") as fh:
-            w = csv.writer(fh)
-            w.writerow(["symbol", "free_float_shares", "source"])
-            for x in syms:
-                w.writerow([x, "", CSV_SOURCE_AUTO])
-        logger.info(f"Nifty50 synth: downloaded {len(syms)} constituents (symbols only) from NSE.")
-        return True
+        return syms
     except Exception as e:
+        FAIL_REASON = FAIL_REASON or str(e)
         logger.warning(f"Nifty50 synth: could not download NSE constituents ({e}).")
+        return None
+
+
+def _download_symbols_only() -> bool:
+    """Fallback: write the symbols-only list (no free-float shares)."""
+    syms = _nifty50_symbols()
+    if not syms:
         return False
+    with open(CONSTITUENTS_CSV, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["symbol", "free_float_shares", "source", "ref_price"])
+        for x in syms:
+            w.writerow([x, "", CSV_SOURCE_AUTO, ""])
+    logger.info(f"Nifty50 synth: downloaded {len(syms)} constituents (symbols only) from NSE.")
+    return True
+
+
+def _fetch_nse_per_stock():
+    """Second route when the bulk snapshot is refused: ask NSE for each stock (2 small calls per stock).
+    free_float_shares = ffmc / last price. The UNIT of ffmc does not matter: it is the same for all 50 stocks and
+    the divisor is calibrated from the live index later, so a common scale cancels out."""
+    global FAIL_REASON
+    from urllib.parse import quote
+    syms = _nifty50_symbols()
+    if not syms:
+        return None
+    try:
+        sess = requests.Session()
+        sess.headers.update(_NSE_HEADERS)
+        sess.get("https://www.nseindia.com/", timeout=20)
+        ref = {"Referer": "https://www.nseindia.com/get-quotes/equity"}
+        out = {}
+        for sym in syms:
+            q = quote(sym, safe="")
+            r1 = sess.get(f"https://www.nseindia.com/api/quote-equity?symbol={q}", timeout=20, headers=ref)
+            if r1.status_code != 200:
+                raise RuntimeError(f"per-stock route answered HTTP {r1.status_code} for {sym} "
+                                   f"(first 100 chars: {r1.text[:100]!r})")
+            px = _f(((r1.json().get("priceInfo")) or {}).get("lastPrice"))
+            r2 = sess.get(f"https://www.nseindia.com/api/quote-equity?symbol={q}&section=trade_info",
+                          timeout=20, headers=ref)
+            if r2.status_code != 200:
+                raise RuntimeError(f"trade_info route answered HTTP {r2.status_code} for {sym}")
+            ffmc = _f((((r2.json().get("marketDeptOrderBook")) or {}).get("tradeInfo") or {}).get("ffmc"))
+            if px > 0 and ffmc > 0:
+                out[sym] = (ffmc, px)
+            time.sleep(0.25)
+        if len(out) < 45:
+            raise RuntimeError(f"per-stock data incomplete: {len(out)} usable stocks of {len(syms)}")
+        return out
+    except Exception as e:
+        FAIL_REASON = (FAIL_REASON + " | " if FAIL_REASON else "") + f"per-stock route: {e}"
+        logger.warning(f"Nifty50 synth: per-stock NSE route failed too ({e}).")
+        return None
+
+
+def _save_per_stock_csv(stocks: dict):
+    with open(CONSTITUENTS_CSV, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["symbol", "free_float_shares", "source", "ref_price"])
+        for sym, (ffmc, px) in sorted(stocks.items()):
+            w.writerow([sym, f"{ffmc / px:.3f}", CSV_SOURCE_QUOTE, f"{px:.2f}"])
+    logger.info(f"Nifty50 synth: free-float shares of {len(stocks)} stocks read from NSE (per-stock route); "
+                f"the divisor will be calibrated from the live index.")
+
+
+def build_manual_file() -> bool:
+    """Used by make_nifty50_constituents.py: write nifty50_constituents.csv WITHOUT a 'source' column, so the
+    collector treats it as hand-made and never overwrites it."""
+    snap = _fetch_nse_snapshot()
+    rows = None
+    if snap:
+        rows = {k: v for k, v in snap[0].items()}
+    else:
+        rows = _fetch_nse_per_stock()
+    if not rows:
+        return False
+    with open("nifty50_constituents.csv", "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["symbol", "free_float_shares"])
+        for sym, (ffmc, px) in sorted(rows.items()):
+            w.writerow([sym, f"{ffmc / px:.3f}"])
+    print(f"Wrote nifty50_constituents.csv with {len(rows)} stocks.")
+    return True
 
 
 def _auto_file_is_from_today() -> bool:
     try:
         with open(CONSTITUENTS_CSV, newline="", encoding="utf-8") as fh:
             first = next(csv.DictReader(fh), None)
-        if not first or (first.get("source") or "").strip() != CSV_SOURCE_AUTO:
+        if not first or (first.get("source") or "").strip() != CSV_SOURCE_AUTO:     # seeds only for the bulk snapshot
             return False
         return datetime.fromtimestamp(os.path.getmtime(CONSTITUENTS_CSV), tz=IST).strftime("%Y-%m-%d") == _today()
     except Exception:
@@ -204,7 +286,7 @@ def _auto_file_needs_refresh() -> bool:
     try:
         with open(CONSTITUENTS_CSV, newline="", encoding="utf-8") as fh:
             first = next(csv.DictReader(fh), None)
-        if not first or (first.get("source") or "").strip() != CSV_SOURCE_AUTO:
+        if not first or (first.get("source") or "").strip() not in AUTO_SOURCES:
             return False
         file_day = datetime.fromtimestamp(os.path.getmtime(CONSTITUENTS_CSV), tz=IST).strftime("%Y-%m-%d")
         return file_day != _today()
@@ -214,13 +296,16 @@ def _auto_file_needs_refresh() -> bool:
 
 def _load_constituents() -> dict:
     """{fyers_symbol: {"name", "ffs"}}. Missing/old auto file -> rebuilt from NSE data."""
-    global HAS_FFS, SEED_OK
+    global HAS_FFS, SEED_OK, SHARES_SOURCE
     out = {}
     exists = os.path.isfile(CONSTITUENTS_CSV) and os.path.getsize(CONSTITUENTS_CSV) > 0
     if not exists or _auto_file_needs_refresh():
         snap = _fetch_nse_snapshot()
+        per = None if snap else _fetch_nse_per_stock()
         if snap:
             _save_snapshot_csv(*snap)
+        elif per:
+            _save_per_stock_csv(per)
         elif not exists and not _download_symbols_only():
             logger.warning(f"Synthetic Nifty 50 disabled: {CONSTITUENTS_CSV} not found and the NSE download failed. "
                            f"Commit that file (columns: symbol,free_float_shares).")
@@ -239,6 +324,9 @@ def _load_constituents() -> dict:
                 missing_ffs = True
                 ffs = 1.0
             out[fsym] = {"name": name, "ffs": ffs, "ref": _f(r.get("ref_price"))}
+            src = r.get("source", "")
+            SHARES_SOURCE = {"nse_api": "today's NSE bulk snapshot",
+                             "nse_quote": "NSE per-stock data"}.get(src, "committed/hand-made file")
     HAS_FFS = not missing_ffs
     SEED_OK = HAS_FFS and _auto_file_is_from_today()
     if len(out) != 50:
@@ -519,8 +607,7 @@ def status() -> str:
     if _engine is None:
         return f"Nifty50: DISABLED - {SYN_OFF_REASON}"
     if "synthetic" in OUTPUTS:
-        src = "committed/hand-made file" if not SEED_OK else "today's NSE snapshot"
-        return (f"Nifty50: synthetic ON ({len(_constituents)} stocks, shares from {src}, "
+        return (f"Nifty50: synthetic ON ({len(_constituents)} stocks, shares from {SHARES_SOURCE}, "
                 f"divisor={'known ' + format(_engine.divisor, ',.4f') if _engine.divisor else 'calibrates when all stocks have ticked'})"
                 f" + official {'ON' if 'official' in OUTPUTS else 'off'}")
     return f"Nifty50: synthetic OFF - {SYN_OFF_REASON or 'not requested'}; official {'ON' if 'official' in OUTPUTS else 'off'}"
