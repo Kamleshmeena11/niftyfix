@@ -58,8 +58,9 @@ jobs:
           FYERS_DEPTH_SOURCE: standard
 
           # --- Nifty 50 index (synthetic engine, fyers_nifty_synth.py) ---
-          # official = exact NSE index price from NSE:NIFTY50-INDEX, turnover/side from the 50 stocks.
-          NIFTY50_PRICE_MODE: official
+          # synthetic = price AND turnover both built from the 50 stocks on every tick (exactly aligned).
+          # official  = exact NSE index price from NSE:NIFTY50-INDEX, turnover/side from the 50 stocks.
+          NIFTY50_PRICE_MODE: synthetic
           # raw = 5-column rows Timestamp;Price;Bid;Ask;Volume (works with the existing HTML).
           # footprint = 4-column rows Timestamp;Price;AskTurnover;BidTurnover.
           NIFTY50_GH_FORMAT: raw
