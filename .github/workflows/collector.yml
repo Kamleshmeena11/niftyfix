@@ -60,8 +60,9 @@ jobs:
           # --- Nifty 50 index (synthetic engine, fyers_nifty_synth.py) ---
           # official = exact NSE index price from NSE:NIFTY50-INDEX, turnover/side from the 50 stocks.
           NIFTY50_PRICE_MODE: official
-          # footprint = GitHub rows are Timestamp;Price;AskTurnover;BidTurnover. raw = 5-column row.
-          NIFTY50_GH_FORMAT: footprint
+          # raw = 5-column rows Timestamp;Price;Bid;Ask;Volume (works with the existing HTML).
+          # footprint = 4-column rows Timestamp;Price;AskTurnover;BidTurnover.
+          NIFTY50_GH_FORMAT: raw
           # Rupee turnover divisor (1 = rupees, 100000 = lakhs, 10000000 = crores).
           NIFTY50_TURNOVER_UNIT: "1"
           # Optional: use your own constituents file instead of the NSE download
