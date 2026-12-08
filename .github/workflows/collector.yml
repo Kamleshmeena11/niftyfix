@@ -32,6 +32,9 @@ jobs:
           cache: "pip"
       - name: 📦 Install dependencies
         run: pip install -r requirements.txt
+      - name: 🔎 Nifty 50 synthetic check (shows immediately why synthetic is on or off)
+        continue-on-error: true
+        run: python fyers_nifty_synth.py
       - name: 🚀 Run collector
         env:
           # --- Fyers ---
