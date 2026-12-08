@@ -13,14 +13,15 @@ Outputs (label "nifty50", separate from your Nifty FUTURES label "nifty"):
 
 Environment (all optional except the constituents file):
     NIFTY50_CONSTITUENTS_CSV  default "nifty50_constituents.csv", columns: symbol[,free_float_shares][,fyers_symbol]
-                              If the file is missing it is downloaded from NSE (ind_nifty50list.csv) and refreshed daily.
-                              free_float_shares is only needed for NIFTY50_PRICE_MODE=synthetic.
+                              If the file is missing it is built from NSE's live Nifty 50 data (free-float market cap per
+                              stock -> shares, and the index divisor) and refreshed daily. A file you write yourself
+                              (without a "source" column) is never overwritten.
                               symbol "RELIANCE" -> NSE:RELIANCE-EQ. Give fyers_symbol for odd names if needed.
     NIFTY50_DIVISOR           fixed NSE divisor. If unset it is calibrated automatically:
     NIFTY50_PREV_CLOSE          previous close of Nifty 50 -> divisor from the stocks' prev_close_price (best), else
                               the first live tick of NSE:NIFTY50-INDEX (subscribed for calibration only)
     NIFTY50_TURNOVER_UNIT     divide rupee turnover by this in RawData.csv (default 1)
-    NIFTY50_PRICE_MODE        "official" (default, exact NSE price) or "synthetic"
+    NIFTY50_PRICE_MODE        "synthetic" (default, built from the 50 stocks) or "official" (exact NSE price)
     NIFTY50_LABEL             default "nifty50"
 """
 import csv
@@ -46,14 +47,14 @@ LABEL = os.environ.get("NIFTY50_LABEL", "nifty50")
 FIXED_DIVISOR = float(os.environ.get("NIFTY50_DIVISOR", "0") or 0)
 PREV_CLOSE = float(os.environ.get("NIFTY50_PREV_CLOSE", "0") or 0)
 TURNOVER_UNIT = float(os.environ.get("NIFTY50_TURNOVER_UNIT", "1") or 1)
-# "official"  (default): Price column = the live official Nifty 50 value from Fyers (NSE:NIFTY50-INDEX), so it
+# "synthetic" (default): Price column = computed from the 50 stocks on every tick (same step as the turnover).
+# "official": Price column = the live official Nifty 50 value from Fyers (NSE:NIFTY50-INDEX), so it
 #                         matches NSE exactly. Turnover + buy/sell still come from the 50 stocks' trades.
-# "synthetic": Price column = computed from the 50 stocks (may differ slightly from NSE).
 # GitHub row format for the HTML chart: "raw" (default) = 5-column rows Timestamp;Price;Bid;Ask;Volume (works with
 # the existing HTML; Volume = rupee turnover, ask-side and bid-side turnover as separate rows),
 # "footprint" = 4-column Timestamp;Price;AskTurnover;BidTurnover. Local RawData.csv / Footprint.csv are not affected.
 GH_FORMAT = os.environ.get("NIFTY50_GH_FORMAT", "raw").strip().lower()
-PRICE_MODE = os.environ.get("NIFTY50_PRICE_MODE", "official").strip().lower()
+PRICE_MODE = os.environ.get("NIFTY50_PRICE_MODE", "synthetic").strip().lower()
 INDEX_SYMBOL = "NSE:NIFTY50-INDEX"     # used only for divisor calibration
 BASE_DIR = "data"
 RAW_HEADER = "Timestamp;Price;Bid;Ask;Volume"
@@ -76,47 +77,113 @@ def _num(x) -> str:
 
 
 NSE_LIST_URL = os.environ.get("NIFTY50_LIST_URL", "https://nsearchives.nseindia.com/content/indices/ind_nifty50list.csv")
-HAS_FFS = True        # False when the constituents file has no free_float_shares -> synthetic price unavailable
+NSE_API_URL = os.environ.get("NIFTY50_NSE_API_URL", "https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%2050")
+_NSE_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/124.0 Safari/537.36",
+    "Accept": "application/json,text/csv,*/*", "Accept-Language": "en-US,en;q=0.9",
+}
+HAS_FFS = True        # False when no free_float_shares are available -> synthetic price impossible
+CSV_SOURCE_AUTO = "nse_api"
 
 
-def _download_constituents() -> bool:
-    """Fetch NSE's official Nifty 50 list (Symbol column) and save it as the constituents file.
-    NSE blocks requests without a browser-like header; cloud IPs are sometimes blocked anyway."""
+def _today() -> str:
+    return datetime.now(IST).strftime("%Y-%m-%d")
+
+
+def _write_divisor_cache(divisor: float):
+    d = os.path.join(BASE_DIR, LABEL)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "divisor.json"), "w") as fh:
+        json.dump({"date": _today(), "divisor": divisor}, fh)
+
+
+def _fetch_nse_snapshot():
+    """One consistent snapshot of NSE's Nifty 50 data: each stock's free-float market cap (ffmc) and last
+    price, plus the index value. From it:  free_float_shares = ffmc / last price
+                                           divisor           = SUM(ffmc) / index value
+    Needs NSE's website cookies, so it first loads the home page. Cloud IPs are sometimes blocked."""
     try:
-        r = requests.get(NSE_LIST_URL, timeout=30, headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-                          "Chrome/124.0 Safari/537.36",
-            "Accept": "text/csv,*/*", "Accept-Language": "en-US,en;q=0.9",
-            "Referer": "https://www.nseindia.com/"})
+        sess = requests.Session()
+        sess.headers.update(_NSE_HEADERS)
+        sess.get("https://www.nseindia.com/", timeout=20)
+        r = sess.get(NSE_API_URL, timeout=30, headers={"Referer": "https://www.nseindia.com/market-data/live-equity-market"})
         r.raise_for_status()
-        rows = list(csv.DictReader(r.text.splitlines()))
-        syms = [(x.get("Symbol") or x.get("symbol") or "").strip().upper() for x in rows]
+        idx_last, stocks = 0.0, {}
+        for row in r.json().get("data", []):
+            sym = (row.get("symbol") or "").strip().upper()
+            if sym in ("NIFTY 50", "NIFTY50"):
+                idx_last = _f(row.get("last")) or _f(row.get("lastPrice"))
+                continue
+            ffmc, px = _f(row.get("ffmc")), _f(row.get("lastPrice"))
+            if sym and ffmc > 0 and px > 0:
+                stocks[sym] = (ffmc, px)
+        if len(stocks) < 45 or idx_last <= 0:
+            raise RuntimeError(f"incomplete snapshot: {len(stocks)} stocks, index={idx_last}")
+        return stocks, idx_last
+    except Exception as e:
+        logger.warning(f"Nifty50 synth: could not read NSE free-float data ({e}).")
+        return None
+
+
+def _save_snapshot_csv(stocks: dict, idx_last: float) -> float:
+    with open(CONSTITUENTS_CSV, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["symbol", "free_float_shares", "source"])
+        for sym, (ffmc, px) in sorted(stocks.items()):
+            w.writerow([sym, f"{ffmc / px:.3f}", CSV_SOURCE_AUTO])
+    divisor = sum(v[0] for v in stocks.values()) / idx_last
+    _write_divisor_cache(divisor)
+    logger.info(f"Nifty50 synth: free-float shares + divisor ({divisor:,.4f}) taken from NSE data "
+                f"(index {idx_last}) -> {CONSTITUENTS_CSV}")
+    return divisor
+
+
+def _download_symbols_only() -> bool:
+    """Fallback: NSE's official constituent list (symbols only, no free-float shares)."""
+    try:
+        r = requests.get(NSE_LIST_URL, timeout=30, headers={**_NSE_HEADERS, "Referer": "https://www.nseindia.com/"})
+        r.raise_for_status()
+        syms = [(x.get("Symbol") or x.get("symbol") or "").strip().upper() for x in csv.DictReader(r.text.splitlines())]
         syms = [x for x in syms if x]
         if len(syms) < 45:
             raise RuntimeError(f"only {len(syms)} symbols in downloaded list")
         with open(CONSTITUENTS_CSV, "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
-            w.writerow(["symbol", "free_float_shares"])
+            w.writerow(["symbol", "free_float_shares", "source"])
             for x in syms:
-                w.writerow([x, ""])
-        logger.info(f"Nifty50 synth: downloaded {len(syms)} constituents from NSE -> {CONSTITUENTS_CSV}")
+                w.writerow([x, "", CSV_SOURCE_AUTO])
+        logger.info(f"Nifty50 synth: downloaded {len(syms)} constituents (symbols only) from NSE.")
         return True
     except Exception as e:
         logger.warning(f"Nifty50 synth: could not download NSE constituents ({e}).")
         return False
 
 
+def _auto_file_needs_refresh() -> bool:
+    """A file made by this script (source=nse_api) is refreshed daily; a hand-made file is never touched."""
+    try:
+        with open(CONSTITUENTS_CSV, newline="", encoding="utf-8") as fh:
+            first = next(csv.DictReader(fh), None)
+        if not first or (first.get("source") or "").strip() != CSV_SOURCE_AUTO:
+            return False
+        return time.time() - os.path.getmtime(CONSTITUENTS_CSV) > 86400
+    except Exception:
+        return False
+
+
 def _load_constituents() -> dict:
-    """{fyers_symbol: {"name", "ffs"}}. Missing file -> auto-download from NSE. free_float_shares is optional."""
+    """{fyers_symbol: {"name", "ffs"}}. Missing/old auto file -> rebuilt from NSE data."""
     global HAS_FFS
     out = {}
-    stale = (os.path.isfile(CONSTITUENTS_CSV)
-             and os.path.getsize(CONSTITUENTS_CSV) > 0
-             and _no_ffs_file_is_old())
-    if not os.path.isfile(CONSTITUENTS_CSV) or stale:
-        if not _download_constituents() and not os.path.isfile(CONSTITUENTS_CSV):
+    exists = os.path.isfile(CONSTITUENTS_CSV) and os.path.getsize(CONSTITUENTS_CSV) > 0
+    if not exists or _auto_file_needs_refresh():
+        snap = _fetch_nse_snapshot()
+        if snap:
+            _save_snapshot_csv(*snap)
+        elif not exists and not _download_symbols_only():
             logger.warning(f"Synthetic Nifty 50 disabled: {CONSTITUENTS_CSV} not found and the NSE download failed. "
-                           f"Commit that file (columns: symbol[,free_float_shares]).")
+                           f"Commit that file (columns: symbol,free_float_shares).")
             return out
     missing_ffs = False
     with open(CONSTITUENTS_CSV, newline="", encoding="utf-8") as fh:
@@ -135,18 +202,6 @@ def _load_constituents() -> dict:
     if len(out) != 50:
         logger.warning(f"Constituents file has {len(out)} stocks, expected 50.")
     return out
-
-
-def _no_ffs_file_is_old() -> bool:
-    """A downloaded list (no free-float column filled) is refreshed after 1 day; a hand-made file never is."""
-    try:
-        with open(CONSTITUENTS_CSV, newline="", encoding="utf-8") as fh:
-            first = next(csv.DictReader(fh), None)
-        if first and _f(first.get("free_float_shares")) > 0:
-            return False
-        return time.time() - os.path.getmtime(CONSTITUENTS_CSV) > 86400
-    except Exception:
-        return False
 
 
 class SyntheticNifty:
@@ -359,15 +414,17 @@ class SyntheticNifty:
 # ---------- module-level wiring used by the collector ----------
 _constituents = _load_constituents()
 if _constituents and not HAS_FFS and PRICE_MODE != "official":
-    logger.warning("Nifty50 synth: no free_float_shares in the constituents file -> using the official index price.")
+    logger.warning("Nifty50 synth: no free_float_shares available (NSE data could not be read and the constituents "
+                   "file has none) -> falling back to the official index price. Commit nifty50_constituents.csv "
+                   "with symbol,free_float_shares to use synthetic mode.")
     PRICE_MODE = "official"
 _engine = SyntheticNifty(_constituents) if _constituents else None
 ENABLED = _engine is not None
 
 # symbols to ADD to your existing SymbolUpdate subscription
 SYMBOLS = list(_constituents.keys())
-if ENABLED and (PRICE_MODE == "official" or not (FIXED_DIVISOR or _engine.divisor or PREV_CLOSE)):
-    SYMBOLS.append(INDEX_SYMBOL)
+if ENABLED:
+    SYMBOLS.append(INDEX_SYMBOL)     # official value is logged next to the synthetic one, and used as calibration fallback
 
 
 def on_tick(message: dict):
