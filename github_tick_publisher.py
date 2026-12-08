@@ -1,23 +1,30 @@
 """
-github_tick_publisher.py  -  publishes the collector's Bank Nifty, Nifty & Reliance tick rows to GitHub,
-in small per-day / per-5-minute files that the HTML chart can read back (history) and keep in sync with live.
+github_tick_publisher.py  -  publishes the collector's Bank Nifty, Nifty, Reliance & Nifty 50 (synthetic)
+tick rows to GitHub, in small per-day / per-5-minute files that the HTML chart can read back (history)
+and keep in sync with live.
 
-Layout in the repo (labels = FYERS_BANKNIFTY_LABEL, FYERS_NIFTY_LABEL & FYERS_RELIANCE_LABEL,
-default "banknifty", "nifty", "reliance"):
+Layout in the repo (labels = FYERS_BANKNIFTY_LABEL, FYERS_NIFTY_LABEL, FYERS_RELIANCE_LABEL &
+NIFTY50_LABEL, default "banknifty", "nifty", "reliance", "nifty50"):
 
     data/banknifty/ticks/2026-11-16/0915.csv      <- every row whose time is 09:15:00 - 09:19:59
     data/banknifty/ticks/2026-11-16/0920.csv
     data/nifty/ticks/2026-11-16/0915.csv
-    data/nifty/ticks/2026-11-16/0920.csv
     data/reliance/ticks/2026-11-16/0915.csv
-    data/reliance/ticks/2026-11-16/0920.csv
+    data/nifty50/ticks/2026-11-16/0915.csv
     ...
 
-Each file holds rows exactly as the collector writes RawData.csv, WITHOUT a header line:
+Row formats (no header line in any file):
 
-    20261116 091503 1234560;54321.5;54321.0;54321.5;75
+    banknifty / nifty / reliance :  20261116 091503 1234560;54321.5;54321.0;54321.5;75
+                                    (Timestamp;Price;Bid;Ask;Volume)
+    nifty50 (footprint, default) :  20261116 091503 1234560;24650.35;182500.5;0
+                                    (Timestamp;Price;AskTurnover;BidTurnover  - this trade only, rupees/unit)
+                                    Set NIFTY50_GH_FORMAT=raw in the collector for the 5-column row instead.
 
-AUTOMATIC CLEANUP (new): only the newest GITHUB_TICK_KEEP_DAYS day-folders are kept (default 10). Older
+This module does not care about the columns: it only reads the timestamp at the start of each row
+(yyyyMMdd HHmmss ...) to pick the day folder and the 5-minute chunk file.
+
+AUTOMATIC CLEANUP: only the newest GITHUB_TICK_KEEP_DAYS day-folders are kept (default 10). Older
 day-folders are deleted from the branch in ONE commit, once at start-up and then every
 GITHUB_TICK_CLEANUP_HOURS (default 6). Today's folder is never deleted. The count is of trading-day
 folders that exist (weekends/holidays have none), so "10" means the last 10 trading days.
@@ -36,7 +43,8 @@ Environment variables (the first three are the ones your script already uses):
     GITHUB_TOKEN                  token with "Contents: read and write" on the repo
     GITHUB_REPOSITORY             "owner/repo"
     GITHUB_DATA_BRANCH            branch to write to (falls back to GITHUB_REF_NAME, then "main")
-    GITHUB_TICK_LABELS            comma list of instrument labels to publish (default: "banknifty,nifty,reliance")
+    GITHUB_TICK_LABELS            comma list of instrument labels to publish
+                                  (default: "banknifty,nifty,reliance,nifty50")
     GITHUB_TICK_PUSH_SECONDS      how often the open chunk is pushed (default 60)
     GITHUB_TICK_CHUNK_MINUTES     chunk length, must divide 60 (default 5)
     GITHUB_TICK_DIR               root folder in the repo (default "data")
@@ -80,6 +88,7 @@ _DEFAULT_LABELS = ",".join([
     os.environ.get("FYERS_BANKNIFTY_LABEL", "banknifty"),
     os.environ.get("FYERS_NIFTY_LABEL", "nifty"),
     os.environ.get("FYERS_RELIANCE_LABEL", "reliance"),
+    os.environ.get("NIFTY50_LABEL", "nifty50"),
 ])
 LABELS = {
     x.strip().lower()
@@ -95,7 +104,8 @@ _chunks: dict = {}
 
 
 def publish_tick(label: str, line: str) -> None:
-    """Call this with every RawData.csv row. Cheap and thread-safe: it only queues the row."""
+    """Call this with every row to publish. Cheap and thread-safe: it only queues the row.
+    The row must start with 'yyyyMMdd HHmmss' (any columns may follow)."""
     if not ENABLED or label.lower() not in LABELS:
         return
     try:
