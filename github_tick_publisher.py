@@ -1,307 +1,336 @@
 """
-fyers_nifty_synth.py - Synthetic Nifty 50 index + rupee-turnover footprint, built from the 50 constituent
-stock ticks that arrive on your EXISTING Fyers data socket (SymbolUpdate). No other feed, no extra thread:
-on_tick() is called from the same websocket callback, so price and turnover come from the same tick.
+github_tick_publisher.py  -  publishes the collector's Bank Nifty, Nifty & Reliance tick rows to GitHub,
+in small per-day / per-5-minute files that the HTML chart can read back (history) and keep in sync with live.
 
-    Synthetic Nifty = SUM(FreeFloatShares_i * LTP_i) / IndexDivisor
-    Tick turnover   = LTQ * LTP
-    LTP >= best ask -> Ask turnover | LTP <= best bid -> Bid turnover | else tick rule
+Layout in the repo (labels = FYERS_BANKNIFTY_LABEL, FYERS_NIFTY_LABEL & FYERS_RELIANCE_LABEL,
+default "banknifty", "nifty", "reliance"):
 
-Outputs (label "nifty50", separate from your Nifty FUTURES label "nifty"):
-    data/nifty50/RawData.csv    Timestamp;Price;Bid;Ask;Volume   (Volume = turnover in rupees / TURNOVER_UNIT)
-    data/nifty50/Footprint.csv  per trade: stock, ltp, ltq, side, turnover, cumulative ask/bid turnover, delta
+    data/banknifty/ticks/2026-11-16/0915.csv      <- every row whose time is 09:15:00 - 09:19:59
+    data/banknifty/ticks/2026-11-16/0920.csv
+    data/nifty/ticks/2026-11-16/0915.csv
+    data/nifty/ticks/2026-11-16/0920.csv
+    data/reliance/ticks/2026-11-16/0915.csv
+    data/reliance/ticks/2026-11-16/0920.csv
+    ...
 
-Environment (all optional except the constituents file):
-    NIFTY50_CONSTITUENTS_CSV  default "nifty50_constituents.csv", columns: symbol,free_float_shares[,fyers_symbol]
-                              symbol "RELIANCE" -> NSE:RELIANCE-EQ. Give fyers_symbol for odd names if needed.
-    NIFTY50_DIVISOR           fixed NSE divisor. If unset it is calibrated automatically:
-    NIFTY50_PREV_CLOSE          previous close of Nifty 50 -> divisor from the stocks' prev_close_price (best), else
-                              the first live tick of NSE:NIFTY50-INDEX (subscribed for calibration only)
-    NIFTY50_TURNOVER_UNIT     divide rupee turnover by this in RawData.csv (default 1)
-    NIFTY50_PRICE_MODE        "official" (default, exact NSE price) or "synthetic"
-    NIFTY50_LABEL             default "nifty50"
+Each file holds rows exactly as the collector writes RawData.csv, WITHOUT a header line:
+
+    20261116 091503 1234560;54321.5;54321.0;54321.5;75
+
+AUTOMATIC CLEANUP (new): only the newest GITHUB_TICK_KEEP_DAYS day-folders are kept (default 10). Older
+day-folders are deleted from the branch in ONE commit, once at start-up and then every
+GITHUB_TICK_CLEANUP_HOURS (default 6). Today's folder is never deleted. The count is of trading-day
+folders that exist (weekends/holidays have none), so "10" means the last 10 trading days.
+
+IMPORTANT ABOUT REPO SIZE: deleting files removes them from the branch, but git keeps every old version in
+its history, so the repository's stored size does NOT shrink by deleting alone. To really cap the size use
+a dedicated data branch (GITHUB_DATA_BRANCH=data, NOT the branch that holds your code) and set
+GITHUB_TICK_SQUASH=true: after a cleanup that deleted something, the branch history is collapsed into a single
+commit (force-update). GitHub then garbage-collects the unreachable old data on its own schedule.
+NEVER enable SQUASH on a branch that contains your code or whose history you want to keep.
+
+Restart safe: the first time a chunk is touched in a run, the existing file is downloaded from GitHub and
+the new rows are appended to it, so a restart in the middle of a chunk never overwrites earlier rows.
+
+Environment variables (the first three are the ones your script already uses):
+    GITHUB_TOKEN                  token with "Contents: read and write" on the repo
+    GITHUB_REPOSITORY             "owner/repo"
+    GITHUB_DATA_BRANCH            branch to write to (falls back to GITHUB_REF_NAME, then "main")
+    GITHUB_TICK_LABELS            comma list of instrument labels to publish (default: "banknifty,nifty,reliance")
+    GITHUB_TICK_PUSH_SECONDS      how often the open chunk is pushed (default 60)
+    GITHUB_TICK_CHUNK_MINUTES     chunk length, must divide 60 (default 5)
+    GITHUB_TICK_DIR               root folder in the repo (default "data")
+    GITHUB_TICK_KEEP_DAYS         newest day-folders to keep, 0 = never delete (default 10)
+    GITHUB_TICK_CLEANUP_HOURS     how often the cleanup runs (default 6)
+    GITHUB_TICK_SQUASH            "true" = collapse branch history after a cleanup (default false, see warning above)
 """
-import csv
-import json
+import asyncio
+import base64
 import logging
 import os
+import queue
+import re
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-try:
-    import github_tick_publisher as ghticks
-except ImportError:
-    ghticks = None
+import requests
 
-logger = logging.getLogger("nifty50_synth")
+logger = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 
-CONSTITUENTS_CSV = os.environ.get("NIFTY50_CONSTITUENTS_CSV", "nifty50_constituents.csv")
-LABEL = os.environ.get("NIFTY50_LABEL", "nifty50")
-FIXED_DIVISOR = float(os.environ.get("NIFTY50_DIVISOR", "0") or 0)
-PREV_CLOSE = float(os.environ.get("NIFTY50_PREV_CLOSE", "0") or 0)
-TURNOVER_UNIT = float(os.environ.get("NIFTY50_TURNOVER_UNIT", "1") or 1)
-# "official"  (default): Price column = the live official Nifty 50 value from Fyers (NSE:NIFTY50-INDEX), so it
-#                         matches NSE exactly. Turnover + buy/sell still come from the 50 stocks' trades.
-# "synthetic": Price column = computed from the 50 stocks (may differ slightly from NSE).
-# GitHub row format for the HTML chart: "footprint" (default) = Timestamp;Price;AskTurnover;BidTurnover,
-# "raw" = the 5-column RawData.csv row. Local RawData.csv / Footprint.csv are not affected.
-GH_FORMAT = os.environ.get("NIFTY50_GH_FORMAT", "footprint").strip().lower()
-PRICE_MODE = os.environ.get("NIFTY50_PRICE_MODE", "official").strip().lower()
-INDEX_SYMBOL = "NSE:NIFTY50-INDEX"     # used only for divisor calibration
-BASE_DIR = "data"
-RAW_HEADER = "Timestamp;Price;Bid;Ask;Volume"
-FP_HEADER = "Timestamp;Index;Stock;LTP;LTQ;Side;Turnover;AskTurnoverCum;BidTurnoverCum;DeltaCum;SyntheticIdx;OfficialIdx"
-MIN_SPREAD = 0.01
+TOKEN = os.environ.get("GITHUB_TOKEN")
+REPO = os.environ.get("GITHUB_REPOSITORY")
+BRANCH = os.environ.get("GITHUB_DATA_BRANCH") or os.environ.get("GITHUB_REF_NAME") or "main"
+API_BASE = os.environ.get("GITHUB_API_BASE", "https://api.github.com")
+ROOT = os.environ.get("GITHUB_TICK_DIR", "data").strip("/")
+PUSH_SECONDS = max(15, int(os.environ.get("GITHUB_TICK_PUSH_SECONDS", "60")))
+CHUNK_MIN = int(os.environ.get("GITHUB_TICK_CHUNK_MINUTES", "5"))
+if CHUNK_MIN < 1 or 60 % CHUNK_MIN != 0:
+    CHUNK_MIN = 5
+TIMEOUT = int(os.environ.get("GITHUB_REQUEST_TIMEOUT_SECONDS", "60"))
+RETRIES = int(os.environ.get("GITHUB_MAX_RETRIES", "3"))
+KEEP_DAYS = int(os.environ.get("GITHUB_TICK_KEEP_DAYS", "10"))
+CLEANUP_HOURS = max(1.0, float(os.environ.get("GITHUB_TICK_CLEANUP_HOURS", "6")))
+SQUASH = os.environ.get("GITHUB_TICK_SQUASH", "false").strip().lower() in ("1", "true", "yes")
+DELETE_BATCH = 300                      # files removed per cleanup commit
+DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+_DEFAULT_LABELS = ",".join([
+    os.environ.get("FYERS_BANKNIFTY_LABEL", "banknifty"),
+    os.environ.get("FYERS_NIFTY_LABEL", "nifty"),
+    os.environ.get("FYERS_RELIANCE_LABEL", "reliance"),
+])
+LABELS = {
+    x.strip().lower()
+    for x in os.environ.get("GITHUB_TICK_LABELS", _DEFAULT_LABELS).split(",")
+    if x.strip()
+}
+ENABLED = bool(TOKEN and REPO)
+
+# rows handed over by the websocket thread; drained by the publisher loop
+_q: "queue.SimpleQueue" = queue.SimpleQueue()
+# repo path -> {"lines": [...], "existing": set, "sha": str|None, "dirty": bool, "touched": float}
+_chunks: dict = {}
 
 
-def _f(x, default=0.0) -> float:
-    try:
-        return float(x)
-    except (TypeError, ValueError):
-        return default
-
-
-def _num(x) -> str:
-    f = float(x)
-    if f.is_integer():
-        return str(int(f))
-    return f"{f:.6f}".rstrip("0").rstrip(".")
-
-
-def _load_constituents() -> dict:
-    """{fyers_symbol: {"name", "ffs"}}"""
-    out = {}
-    if not os.path.isfile(CONSTITUENTS_CSV):
-        logger.warning(f"Synthetic Nifty 50 disabled: {CONSTITUENTS_CSV} not found.")
-        return out
-    with open(CONSTITUENTS_CSV, newline="", encoding="utf-8") as fh:
-        for r in csv.DictReader(fh):
-            r = {k.strip().lower(): (v or "").strip() for k, v in r.items()}
-            name = r["symbol"].upper()
-            fsym = r.get("fyers_symbol") or f"NSE:{name}-EQ"
-            out[fsym] = {"name": name, "ffs": float(r["free_float_shares"])}
-    if len(out) != 50:
-        logger.warning(f"Constituents file has {len(out)} stocks, expected 50.")
-    return out
-
-
-class SyntheticNifty:
-    def __init__(self, constituents: dict):
-        self.c = constituents
-        self.ltp = {s: 0.0 for s in constituents}
-        self.prev_close = {s: 0.0 for s in constituents}
-        self.cum_vol = {s: None for s in constituents}
-        self.bid = {s: 0.0 for s in constituents}
-        self.ask = {s: 0.0 for s in constituents}
-        self.last_side = {s: 0 for s in constituents}
-        self.seen = set()
-        self.weighted_sum = 0.0
-        self.updates = 0
-        self.index_ref = 0.0
-        self.divisor = FIXED_DIVISOR or self._load_cached_divisor()
-        self.ask_turnover = 0.0
-        self.bid_turnover = 0.0
-        self.last_ts = (0, 0)
-        self.rows = 0
-
-    # ---------- divisor ----------
-    def _cache_path(self):
-        return os.path.join(BASE_DIR, LABEL, "divisor.json")
-
-    def _load_cached_divisor(self) -> float:
-        try:
-            with open(self._cache_path()) as fh:
-                d = json.load(fh)
-            if d.get("date") == datetime.now(IST).strftime("%Y-%m-%d"):
-                logger.info(f"Nifty50 synth: using cached divisor {d['divisor']}")
-                return float(d["divisor"])
-        except Exception:
-            pass
-        return 0.0
-
-    def _save_divisor(self):
-        os.makedirs(os.path.dirname(self._cache_path()), exist_ok=True)
-        with open(self._cache_path(), "w") as fh:
-            json.dump({"date": datetime.now(IST).strftime("%Y-%m-%d"), "divisor": self.divisor}, fh)
-
-    def ready(self) -> bool:
-        return len(self.seen) == len(self.c)
-
-    def _try_calibrate(self):
-        if self.divisor or not self.ready():
-            return
-        if PREV_CLOSE and all(v > 0 for v in self.prev_close.values()):
-            self.divisor = sum(self.c[s]["ffs"] * self.prev_close[s] for s in self.c) / PREV_CLOSE
-            logger.info(f"Nifty50 synth: divisor from previous closes = {self.divisor:.6f}")
-        elif self.index_ref > 0:
-            self.divisor = self.weighted_sum / self.index_ref
-            logger.info(f"Nifty50 synth: divisor against live Nifty {self.index_ref} = {self.divisor:.6f}")
-        else:
-            return
-        self._save_divisor()
-
-    def index_price(self) -> float:
-        return self.weighted_sum / self.divisor if self.divisor else 0.0
-
-    # ---------- one Fyers SymbolUpdate ----------
-    def on_tick(self, m: dict):
-        sym = m.get("symbol")
-        if sym == INDEX_SYMBOL:
-            v = _f(m.get("ltp"))
-            if v > 0:
-                self.index_ref = v                    # always keep the latest official value
-            self._try_calibrate()
-            return
-        if sym not in self.c:
-            return
-        px = _f(m.get("ltp"))
-        if px <= 0:
-            return
-
-        pc = _f(m.get("prev_close_price"))
-        if pc > 0:
-            self.prev_close[sym] = pc
-        b, a = _f(m.get("bid_price")), _f(m.get("ask_price"))
-        if b > 0:
-            self.bid[sym] = b
-        if a > 0:
-            self.ask[sym] = a
-
-        first = sym not in self.seen
-        prev_px = self.ltp[sym]
-        self.weighted_sum += self.c[sym]["ffs"] * (px - prev_px)     # O(1) index update, same step as the tick
-        self.ltp[sym] = px
-        self.seen.add(sym)
-        self.updates += 1
-        if self.updates % 20000 == 0:                                 # remove float drift
-            self.weighted_sum = sum(self.c[s]["ffs"] * self.ltp[s] for s in self.c)
-        self._try_calibrate()
-
-        # a real trade = cumulative day volume went up (repeated snapshots are not trades)
-        cv = m.get("vol_traded_today")
-        if cv is None:
-            return
-        cv = _f(cv)
-        pv = self.cum_vol[sym]
-        self.cum_vol[sym] = cv
-        if pv is None or first or cv < pv:
-            return                                                    # baseline / reset / out-of-order
-        dv = cv - pv
-        if dv <= 0:
-            return
-        if PRICE_MODE == "official":
-            if self.index_ref <= 0:
-                return                                # wait for the first official index tick
-        elif not (self.ready() and self.divisor):
-            return
-        ltq = _f(m.get("last_traded_qty"))
-        qty = ltq if 0 < ltq < dv else dv                             # last print, exact price
-        missed = dv - qty                                             # traded between snapshots
-
-        # aggressor side from THIS stock's own book at this instant
-        bid, ask = self.bid[sym], self.ask[sym]
-        if ask > 0 and px >= ask:
-            side = 1
-        elif bid > 0 and px <= bid:
-            side = -1
-        elif prev_px and px > prev_px:
-            side = 1
-        elif prev_px and px < prev_px:
-            side = -1
-        else:
-            side = self.last_side[sym] or 1
-        self.last_side[sym] = side
-
-        turnover = qty * px
-        row_ask = row_bid = 0.0                                       # this trade's split, in rupees
-        if side > 0:
-            row_ask += turnover
-        else:
-            row_bid += turnover
-        if missed > 0:                                                # unplaced volume follows the price move
-            ms = 1 if px > prev_px else (-1 if px < prev_px else side)
-            mt = missed * px
-            if ms > 0:
-                row_ask += mt
-            else:
-                row_bid += mt
-            turnover += mt
-        self.ask_turnover += row_ask
-        self.bid_turnover += row_bid
-        self._write(sym, px, qty + missed, side, turnover, row_ask, row_bid)
-
-    # ---------- output ----------
-    def _write(self, sym, stock_px, qty, side, turnover, row_ask, row_bid):
-        synth = round(self.index_price(), 2)
-        official = self.index_ref
-        idx = official if (PRICE_MODE == "official" and official > 0) else synth
-        now = datetime.now(IST)
-        sec, micros = int(now.timestamp()), now.microsecond
-        if sec == self.last_ts[0] and micros <= self.last_ts[1]:
-            micros = min(self.last_ts[1] + 1, 999_999)
-        self.last_ts = (sec, micros)
-        ts = f"{now.strftime('%Y%m%d %H%M%S')} {micros * 10:07d}"
-
-        # bid/ask set so the chart rule (price>=ask buy, price<=bid sell) matches the side decided above
-        bid, ask = (idx - MIN_SPREAD, idx) if side > 0 else (idx, idx + MIN_SPREAD)
-        raw_line = f"{ts};{_num(idx)};{_num(round(bid, 2))};{_num(round(ask, 2))};{_num(round(turnover / TURNOVER_UNIT, 2))}"
-
-        d = os.path.join(BASE_DIR, LABEL)
-        os.makedirs(d, exist_ok=True)
-        raw = os.path.join(d, "RawData.csv")
-        new = not os.path.exists(raw) or os.path.getsize(raw) == 0
-        with open(raw, "a", encoding="utf-8") as fh:
-            if new:
-                fh.write(RAW_HEADER + "\n")
-            fh.write(raw_line + "\n")
-        if ghticks is not None:
-            if GH_FORMAT == "footprint":
-                # GitHub row: Timestamp;Price;AskTurnover;BidTurnover  (rupees / TURNOVER_UNIT, this trade only)
-                ghticks.publish_tick(LABEL, f"{ts};{_num(idx)};{_num(round(row_ask / TURNOVER_UNIT, 2))};"
-                                            f"{_num(round(row_bid / TURNOVER_UNIT, 2))}")
-            else:
-                ghticks.publish_tick(LABEL, raw_line)
-
-        fp = os.path.join(d, "Footprint.csv")
-        new = not os.path.exists(fp) or os.path.getsize(fp) == 0
-        with open(fp, "a", encoding="utf-8") as fh:
-            if new:
-                fh.write(FP_HEADER + "\n")
-            fh.write(";".join([
-                ts, _num(idx), self.c[sym]["name"], _num(stock_px), _num(qty),
-                "ASK" if side > 0 else "BID", _num(round(turnover, 2)),
-                _num(round(self.ask_turnover, 2)), _num(round(self.bid_turnover, 2)),
-                _num(round(self.ask_turnover - self.bid_turnover, 2)),
-                _num(synth), _num(official),
-            ]) + "\n")
-        self.rows += 1
-
-
-# ---------- module-level wiring used by the collector ----------
-_constituents = _load_constituents()
-_engine = SyntheticNifty(_constituents) if _constituents else None
-ENABLED = _engine is not None
-
-# symbols to ADD to your existing SymbolUpdate subscription
-SYMBOLS = list(_constituents.keys())
-if ENABLED and (PRICE_MODE == "official" or not (FIXED_DIVISOR or _engine.divisor or PREV_CLOSE)):
-    SYMBOLS.append(INDEX_SYMBOL)
-
-
-def on_tick(message: dict):
-    """Call from on_message for every SymbolUpdate. Never raises."""
-    if _engine is None:
+def publish_tick(label: str, line: str) -> None:
+    """Call this with every RawData.csv row. Cheap and thread-safe: it only queues the row."""
+    if not ENABLED or label.lower() not in LABELS:
         return
     try:
-        _engine.on_tick(message)
-    except Exception as e:
-        logger.error(f"Nifty50 synth error: {e}")
+        day = line[0:8]                       # yyyyMMdd
+        hh = int(line[9:11])
+        mm = int(line[11:13])
+        if len(day) != 8 or not day.isdigit():
+            return
+    except (ValueError, IndexError):
+        return
+    start = (mm // CHUNK_MIN) * CHUNK_MIN
+    _q.put((label, f"{day[0:4]}-{day[4:6]}-{day[6:8]}", f"{hh:02d}{start:02d}", line))
 
 
-def stats() -> str:
-    if _engine is None:
-        return "nifty50 synth disabled"
-    return (f"nifty50 synth: stocks={len(_engine.seen)}/50 divisor={_engine.divisor:.4f} "
-            f"synthetic={_engine.index_price():.2f} official={_engine.index_ref:.2f} mode={PRICE_MODE} rows={_engine.rows} "
-            f"askT={_engine.ask_turnover:,.0f} bidT={_engine.bid_turnover:,.0f}")
+def _headers(raw: bool = False) -> dict:
+    return {
+        "Authorization": f"Bearer {TOKEN}",
+        "Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def _url(path: str) -> str:
+    return f"{API_BASE}/repos/{REPO}/contents/{path}"
+
+
+def _load_chunk(path: str) -> dict:
+    """Existing content of one chunk file on GitHub (empty if it does not exist yet)."""
+    chunk = {"lines": [], "existing": set(), "sha": None, "dirty": False, "touched": time.time()}
+    for attempt in range(1, RETRIES + 1):
+        try:
+            r = requests.get(_url(path), headers=_headers(), params={"ref": BRANCH}, timeout=TIMEOUT)
+            if r.status_code == 404:
+                return chunk
+            if not r.ok:
+                logger.error(f"GitHub read {path}: {r.status_code} {r.text[:200]}")
+                return chunk
+            data = r.json()
+            chunk["sha"] = data.get("sha")
+            text = ""
+            if data.get("encoding") == "base64" and data.get("content"):
+                text = base64.b64decode(data["content"]).decode("utf-8", "replace")
+            elif data.get("size"):
+                rr = requests.get(_url(path), headers=_headers(raw=True), params={"ref": BRANCH}, timeout=TIMEOUT)
+                text = rr.text if rr.ok else ""
+            chunk["lines"] = [ln for ln in text.splitlines() if ln.strip()]
+            chunk["existing"] = set(chunk["lines"])
+            return chunk
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"GitHub read {path} attempt {attempt}/{RETRIES}: {e}")
+            time.sleep(2 * attempt)
+    return chunk
+
+
+def _put_chunk(path: str, chunk: dict) -> bool:
+    body = ("\n".join(chunk["lines"]) + "\n").encode("utf-8")
+    for attempt in range(1, RETRIES + 1):
+        try:
+            payload = {
+                "message": f"ticks: {path} [skip ci]",
+                "content": base64.b64encode(body).decode("ascii"),
+                "branch": BRANCH,
+            }
+            if chunk["sha"]:
+                payload["sha"] = chunk["sha"]
+            r = requests.put(_url(path), headers=_headers(), json=payload, timeout=TIMEOUT)
+            if r.status_code in (409, 422):          # stale sha -> re-read the sha and try again
+                g = requests.get(_url(path), headers=_headers(), params={"ref": BRANCH}, timeout=TIMEOUT)
+                chunk["sha"] = g.json().get("sha") if g.ok else None
+                continue
+            if not r.ok:
+                logger.error(f"GitHub write {path}: {r.status_code} {r.text[:200]}")
+                return False
+            chunk["sha"] = (r.json().get("content") or {}).get("sha")
+            chunk["dirty"] = False
+            return True
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"GitHub write {path} attempt {attempt}/{RETRIES}: {e}")
+            time.sleep(3 * attempt)
+    return False
+
+
+def _drain_and_push() -> None:
+    """Moves queued rows into their chunks and uploads every chunk that changed."""
+    items = []
+    try:
+        while True:
+            items.append(_q.get_nowait())
+    except queue.Empty:
+        pass
+
+    now = time.time()
+    for label, day, hhmm, line in items:
+        path = f"{ROOT}/{label}/ticks/{day}/{hhmm}.csv"
+        chunk = _chunks.get(path)
+        if chunk is None:
+            chunk = _chunks[path] = _load_chunk(path)
+        if line in chunk["existing"]:                 # row already on GitHub (restart overlap)
+            continue
+        chunk["lines"].append(line)
+        chunk["dirty"] = True
+        chunk["touched"] = now
+
+    pushed = 0
+    for path in sorted(p for p, c in _chunks.items() if c["dirty"]):
+        if _put_chunk(path, _chunks[path]):
+            pushed += 1
+        time.sleep(1)                                 # stay well below GitHub's secondary rate limit
+    if pushed:
+        logger.info(f"[GITHUB TICKS] pushed {pushed} chunk file(s), {len(items)} new row(s)")
+
+    # forget finished chunks so memory stays small
+    for path in [p for p, c in _chunks.items() if not c["dirty"] and now - c["touched"] > 3 * CHUNK_MIN * 60]:
+        del _chunks[path]
+
+
+# =========================================================
+# --- Automatic cleanup: keep only the newest KEEP_DAYS day-folders ---
+# =========================================================
+def _git(method: str, path: str, **kw):
+    return requests.request(method, f"{API_BASE}/repos/{REPO}/{path}", headers=_headers(), timeout=TIMEOUT, **kw)
+
+
+def _list_old_day_files() -> list:
+    """Repo paths of every file inside day-folders older than the newest KEEP_DAYS (never today's)."""
+    today = datetime.now(IST).strftime("%Y-%m-%d")
+    paths = []
+    for label in sorted(LABELS):
+        base = f"{ROOT}/{label}/ticks"
+        r = requests.get(_url(base), headers=_headers(), params={"ref": BRANCH}, timeout=TIMEOUT)
+        if r.status_code == 404:
+            continue
+        if not r.ok:
+            raise RuntimeError(f"list {base}: {r.status_code} {r.text[:200]}")
+        days = sorted(x["name"] for x in r.json() if x.get("type") == "dir" and DAY_RE.match(x["name"]))
+        for d in days[:-KEEP_DAYS]:
+            if d >= today:                            # safety: never touch today / future folders
+                continue
+            rr = requests.get(_url(f"{base}/{d}"), headers=_headers(), params={"ref": BRANCH}, timeout=TIMEOUT)
+            if not rr.ok:
+                raise RuntimeError(f"list {base}/{d}: {rr.status_code} {rr.text[:200]}")
+            paths += [f["path"] for f in rr.json() if f.get("type") == "file"]
+    return paths
+
+
+def _delete_paths(paths: list) -> int:
+    """Removes the given files from the branch with one commit per DELETE_BATCH files (git trees API)."""
+    removed = 0
+    for i in range(0, len(paths), DELETE_BATCH):
+        part = paths[i:i + DELETE_BATCH]
+        for attempt in range(1, RETRIES + 1):
+            head = _git("GET", f"git/ref/heads/{BRANCH}").json()["object"]["sha"]
+            base_tree = _git("GET", f"git/commits/{head}").json()["tree"]["sha"]
+            tr = _git("POST", "git/trees", json={
+                "base_tree": base_tree,
+                "tree": [{"path": p, "mode": "100644", "type": "blob", "sha": None} for p in part],
+            })
+            if not tr.ok:
+                raise RuntimeError(f"tree: {tr.status_code} {tr.text[:200]}")
+            cm = _git("POST", "git/commits", json={
+                "message": f"ticks: remove {len(part)} file(s) older than {KEEP_DAYS} days [skip ci]",
+                "tree": tr.json()["sha"],
+                "parents": [head],
+            })
+            if not cm.ok:
+                raise RuntimeError(f"commit: {cm.status_code} {cm.text[:200]}")
+            up = _git("PATCH", f"git/refs/heads/{BRANCH}", json={"sha": cm.json()["sha"]})
+            if up.ok:
+                removed += len(part)
+                break
+            time.sleep(2 * attempt)                   # branch moved (another push) -> retry on the new head
+        else:
+            raise RuntimeError("could not update the branch after retries")
+    for p in paths:                                   # drop any cached copy of a deleted file
+        _chunks.pop(p, None)
+    return removed
+
+
+def _squash_branch_history() -> None:
+    """Collapses the branch into ONE commit with the same files (force-update). Only for a dedicated data branch."""
+    head = _git("GET", f"git/ref/heads/{BRANCH}").json()["object"]["sha"]
+    tree = _git("GET", f"git/commits/{head}").json()["tree"]["sha"]
+    cm = _git("POST", "git/commits", json={
+        "message": f"ticks: squashed history, keeping newest {KEEP_DAYS} days [skip ci]",
+        "tree": tree,
+        "parents": [],
+    })
+    if not cm.ok:
+        raise RuntimeError(f"squash commit: {cm.status_code} {cm.text[:200]}")
+    up = _git("PATCH", f"git/refs/heads/{BRANCH}", json={"sha": cm.json()["sha"], "force": True})
+    if not up.ok:
+        raise RuntimeError(f"squash ref: {up.status_code} {up.text[:200]}")
+    logger.info(f"[GITHUB TICKS] history of '{BRANCH}' squashed to one commit (old data is garbage-collected by GitHub).")
+
+
+def cleanup_old_days() -> None:
+    """Deletes day-folders older than the newest KEEP_DAYS. Safe to call at any time."""
+    if not ENABLED or KEEP_DAYS <= 0:
+        return
+    paths = _list_old_day_files()
+    if not paths:
+        logger.info(f"[GITHUB TICKS] cleanup: nothing older than the newest {KEEP_DAYS} day(s).")
+        return
+    removed = _delete_paths(paths)
+    logger.info(f"[GITHUB TICKS] cleanup: removed {removed} file(s) older than the newest {KEEP_DAYS} day(s).")
+    if SQUASH:
+        _squash_branch_history()
+
+
+async def publisher_loop() -> None:
+    """Add this to the asyncio.gather(...) in main()."""
+    if not ENABLED:
+        logger.warning("GitHub tick publisher disabled: set GITHUB_TOKEN and GITHUB_REPOSITORY.")
+        return
+    logger.info(
+        f"GitHub tick publisher on: {REPO}@{BRANCH} -> {ROOT}/<label>/ticks/<date>/<HHMM>.csv "
+        f"(labels={sorted(LABELS)}, every {PUSH_SECONDS}s, {CHUNK_MIN}-minute chunks, "
+        f"keep newest {KEEP_DAYS} day(s){', history squash ON' if SQUASH else ''})"
+    )
+    last_cleanup = 0.0
+    while True:
+        await asyncio.sleep(PUSH_SECONDS)
+        try:
+            await asyncio.to_thread(_drain_and_push)
+        except Exception as e:                        # never let a GitHub hiccup stop data collection
+            logger.error(f"GitHub tick publisher error: {e}")
+        if KEEP_DAYS > 0 and time.time() - last_cleanup >= CLEANUP_HOURS * 3600:
+            last_cleanup = time.time()
+            try:                                      # runs after the push, never at the same time as it
+                await asyncio.to_thread(cleanup_old_days)
+            except Exception as e:
+                logger.error(f"GitHub tick cleanup error (will retry in {CLEANUP_HOURS:g} h): {e}")
+
+
+def flush_now() -> None:
+    """Push whatever is queued right now (call on shutdown)."""
+    if ENABLED:
+        _drain_and_push()
