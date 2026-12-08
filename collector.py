@@ -12,7 +12,9 @@ Outputs (label "nifty50", separate from your Nifty FUTURES label "nifty"):
     data/nifty50/Footprint.csv  per trade: stock, ltp, ltq, side, turnover, cumulative ask/bid turnover, delta
 
 Environment (all optional except the constituents file):
-    NIFTY50_CONSTITUENTS_CSV  default "nifty50_constituents.csv", columns: symbol,free_float_shares[,fyers_symbol]
+    NIFTY50_CONSTITUENTS_CSV  default "nifty50_constituents.csv", columns: symbol[,free_float_shares][,fyers_symbol]
+                              If the file is missing it is downloaded from NSE (ind_nifty50list.csv) and refreshed daily.
+                              free_float_shares is only needed for NIFTY50_PRICE_MODE=synthetic.
                               symbol "RELIANCE" -> NSE:RELIANCE-EQ. Give fyers_symbol for odd names if needed.
     NIFTY50_DIVISOR           fixed NSE divisor. If unset it is calibrated automatically:
     NIFTY50_PREV_CLOSE          previous close of Nifty 50 -> divisor from the stocks' prev_close_price (best), else
@@ -25,8 +27,11 @@ import csv
 import json
 import logging
 import os
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
+import requests
 
 try:
     import github_tick_publisher as ghticks
@@ -69,21 +74,78 @@ def _num(x) -> str:
     return f"{f:.6f}".rstrip("0").rstrip(".")
 
 
+NSE_LIST_URL = os.environ.get("NIFTY50_LIST_URL", "https://nsearchives.nseindia.com/content/indices/ind_nifty50list.csv")
+HAS_FFS = True        # False when the constituents file has no free_float_shares -> synthetic price unavailable
+
+
+def _download_constituents() -> bool:
+    """Fetch NSE's official Nifty 50 list (Symbol column) and save it as the constituents file.
+    NSE blocks requests without a browser-like header; cloud IPs are sometimes blocked anyway."""
+    try:
+        r = requests.get(NSE_LIST_URL, timeout=30, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/124.0 Safari/537.36",
+            "Accept": "text/csv,*/*", "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://www.nseindia.com/"})
+        r.raise_for_status()
+        rows = list(csv.DictReader(r.text.splitlines()))
+        syms = [(x.get("Symbol") or x.get("symbol") or "").strip().upper() for x in rows]
+        syms = [x for x in syms if x]
+        if len(syms) < 45:
+            raise RuntimeError(f"only {len(syms)} symbols in downloaded list")
+        with open(CONSTITUENTS_CSV, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["symbol", "free_float_shares"])
+            for x in syms:
+                w.writerow([x, ""])
+        logger.info(f"Nifty50 synth: downloaded {len(syms)} constituents from NSE -> {CONSTITUENTS_CSV}")
+        return True
+    except Exception as e:
+        logger.warning(f"Nifty50 synth: could not download NSE constituents ({e}).")
+        return False
+
+
 def _load_constituents() -> dict:
-    """{fyers_symbol: {"name", "ffs"}}"""
+    """{fyers_symbol: {"name", "ffs"}}. Missing file -> auto-download from NSE. free_float_shares is optional."""
+    global HAS_FFS
     out = {}
-    if not os.path.isfile(CONSTITUENTS_CSV):
-        logger.warning(f"Synthetic Nifty 50 disabled: {CONSTITUENTS_CSV} not found.")
-        return out
+    stale = (os.path.isfile(CONSTITUENTS_CSV)
+             and os.path.getsize(CONSTITUENTS_CSV) > 0
+             and _no_ffs_file_is_old())
+    if not os.path.isfile(CONSTITUENTS_CSV) or stale:
+        if not _download_constituents() and not os.path.isfile(CONSTITUENTS_CSV):
+            logger.warning(f"Synthetic Nifty 50 disabled: {CONSTITUENTS_CSV} not found and the NSE download failed. "
+                           f"Commit that file (columns: symbol[,free_float_shares]).")
+            return out
+    missing_ffs = False
     with open(CONSTITUENTS_CSV, newline="", encoding="utf-8") as fh:
         for r in csv.DictReader(fh):
-            r = {k.strip().lower(): (v or "").strip() for k, v in r.items()}
-            name = r["symbol"].upper()
+            r = {k.strip().lower(): (v or "").strip() for k, v in r.items() if k}
+            name = (r.get("symbol") or "").upper()
+            if not name:
+                continue
             fsym = r.get("fyers_symbol") or f"NSE:{name}-EQ"
-            out[fsym] = {"name": name, "ffs": float(r["free_float_shares"])}
+            ffs = _f(r.get("free_float_shares"))
+            if ffs <= 0:
+                missing_ffs = True
+                ffs = 1.0
+            out[fsym] = {"name": name, "ffs": ffs}
+    HAS_FFS = not missing_ffs
     if len(out) != 50:
         logger.warning(f"Constituents file has {len(out)} stocks, expected 50.")
     return out
+
+
+def _no_ffs_file_is_old() -> bool:
+    """A downloaded list (no free-float column filled) is refreshed after 1 day; a hand-made file never is."""
+    try:
+        with open(CONSTITUENTS_CSV, newline="", encoding="utf-8") as fh:
+            first = next(csv.DictReader(fh), None)
+        if first and _f(first.get("free_float_shares")) > 0:
+            return False
+        return time.time() - os.path.getmtime(CONSTITUENTS_CSV) > 86400
+    except Exception:
+        return False
 
 
 class SyntheticNifty:
@@ -129,7 +191,7 @@ class SyntheticNifty:
         return len(self.seen) == len(self.c)
 
     def _try_calibrate(self):
-        if self.divisor or not self.ready():
+        if self.divisor or not self.ready() or not HAS_FFS:
             return
         if PREV_CLOSE and all(v > 0 for v in self.prev_close.values()):
             self.divisor = sum(self.c[s]["ffs"] * self.prev_close[s] for s in self.c) / PREV_CLOSE
@@ -280,6 +342,9 @@ class SyntheticNifty:
 
 # ---------- module-level wiring used by the collector ----------
 _constituents = _load_constituents()
+if _constituents and not HAS_FFS and PRICE_MODE != "official":
+    logger.warning("Nifty50 synth: no free_float_shares in the constituents file -> using the official index price.")
+    PRICE_MODE = "official"
 _engine = SyntheticNifty(_constituents) if _constituents else None
 ENABLED = _engine is not None
 
