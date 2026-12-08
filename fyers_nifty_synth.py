@@ -91,6 +91,7 @@ _NSE_HEADERS = {
     "Accept": "application/json,text/csv,*/*", "Accept-Language": "en-US,en;q=0.9",
 }
 HAS_FFS = True        # False when no free_float_shares are available -> synthetic price impossible
+SEED_OK = False       # True only when the file was built from today's NSE snapshot (reference prices are current)
 CSV_SOURCE_AUTO = "nse_api"
 
 
@@ -167,6 +168,17 @@ def _download_symbols_only() -> bool:
         return False
 
 
+def _auto_file_is_from_today() -> bool:
+    try:
+        with open(CONSTITUENTS_CSV, newline="", encoding="utf-8") as fh:
+            first = next(csv.DictReader(fh), None)
+        if not first or (first.get("source") or "").strip() != CSV_SOURCE_AUTO:
+            return False
+        return datetime.fromtimestamp(os.path.getmtime(CONSTITUENTS_CSV), tz=IST).strftime("%Y-%m-%d") == _today()
+    except Exception:
+        return False
+
+
 def _auto_file_needs_refresh() -> bool:
     """A file made by this script (source=nse_api) is refreshed daily; a hand-made file is never touched."""
     try:
@@ -182,7 +194,7 @@ def _auto_file_needs_refresh() -> bool:
 
 def _load_constituents() -> dict:
     """{fyers_symbol: {"name", "ffs"}}. Missing/old auto file -> rebuilt from NSE data."""
-    global HAS_FFS
+    global HAS_FFS, SEED_OK
     out = {}
     exists = os.path.isfile(CONSTITUENTS_CSV) and os.path.getsize(CONSTITUENTS_CSV) > 0
     if not exists or _auto_file_needs_refresh():
@@ -207,6 +219,7 @@ def _load_constituents() -> dict:
                 ffs = 1.0
             out[fsym] = {"name": name, "ffs": ffs, "ref": _f(r.get("ref_price"))}
     HAS_FFS = not missing_ffs
+    SEED_OK = HAS_FFS and _auto_file_is_from_today()
     if len(out) != 50:
         logger.warning(f"Constituents file has {len(out)} stocks, expected 50.")
     return out
@@ -228,7 +241,7 @@ class SyntheticNifty:
         self.index_ref = 0.0
         # Seed every stock with the price from the NSE snapshot (what NSE itself uses for a stock that has not
         # traded yet), so the synthetic index is valid from the first trade and never waits for all 50 stocks.
-        if HAS_FFS:
+        if HAS_FFS and SEED_OK:
             for sym, v in constituents.items():
                 if v.get("ref", 0) > 0:
                     self.ltp[sym] = v["ref"]
