@@ -10,7 +10,8 @@ NIFTY50_LABEL, default "banknifty", "nifty", "reliance", "nifty50"):
     data/banknifty/ticks/2026-11-16/0920.csv
     data/nifty/ticks/2026-11-16/0915.csv
     data/reliance/ticks/2026-11-16/0915.csv
-    data/nifty50/ticks/2026-11-16/0915.csv
+    data/nifty50/ticks/2026-11-16/0915.csv            <- Nifty 50 with SYNTHETIC price (from the 50 stocks)
+    data/nifty50_official/ticks/2026-11-16/0915.csv   <- same trades/turnover with the OFFICIAL Nifty price
     ...
 
 Row formats (no header line in any file):
@@ -44,7 +45,7 @@ Environment variables (the first three are the ones your script already uses):
     GITHUB_REPOSITORY             "owner/repo"
     GITHUB_DATA_BRANCH            branch to write to (falls back to GITHUB_REF_NAME, then "main")
     GITHUB_TICK_LABELS            comma list of instrument labels to publish
-                                  (default: "banknifty,nifty,reliance,nifty50")
+                                  (default: "banknifty,nifty,reliance,nifty50,nifty50_official")
     GITHUB_TICK_PUSH_SECONDS      how often the open chunk is pushed (default 60)
     GITHUB_TICK_CHUNK_MINUTES     chunk length, must divide 60 (default 5)
     GITHUB_TICK_DIR               root folder in the repo (default "data")
@@ -89,6 +90,7 @@ _DEFAULT_LABELS = ",".join([
     os.environ.get("FYERS_NIFTY_LABEL", "nifty"),
     os.environ.get("FYERS_RELIANCE_LABEL", "reliance"),
     os.environ.get("NIFTY50_LABEL", "nifty50"),
+    os.environ.get("NIFTY50_OFFICIAL_LABEL", "nifty50_official"),
 ])
 LABELS = {
     x.strip().lower()
