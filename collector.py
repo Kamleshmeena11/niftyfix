@@ -1741,6 +1741,8 @@ async def main():
            if nifty50.ENABLED else " | Nifty 50 index disabled (no constituents file)")
     )
 
+    logger.info(nifty50.status())          # says plainly whether the SYNTHETIC output is on, and if not, why
+
     # Restore prior data BEFORE anything writes locally, so the first cloud
     # sync appends onto history instead of overwriting it with a near-empty
     # file. Drive first; GitHub as fallback. Only restores when the local
