@@ -42,6 +42,11 @@ from zoneinfo import ZoneInfo
 import requests
 
 try:
+    import numpy as np
+except ImportError:          # numpy only needed for the learned-weights mode
+    np = None
+
+try:
     import github_tick_publisher as ghticks
 except ImportError:
     ghticks = None
@@ -67,7 +72,7 @@ _legacy = os.environ.get("NIFTY50_PRICE_MODE", "").strip().lower()      # old si
 OUTPUTS = {x.strip().lower() for x in
            os.environ.get("NIFTY50_OUTPUTS", _legacy or "synthetic,official").split(",")
            if x.strip().lower() in ("synthetic", "official")} or {"synthetic", "official"}
-INDEX_SYMBOL = "NSE:NIFTY50-INDEX"     # used only for divisor calibration
+INDEX_SYMBOL = "NSE:NIFTY50-INDEX"     # official value: output, comparison column, calibration / weight learning
 BASE_DIR = "data"
 RAW_HEADER = "Timestamp;Price;Bid;Ask;Volume"
 FP_HEADER = "Timestamp;Index;Stock;LTP;LTQ;Side;Turnover;AskTurnoverCum;BidTurnoverCum;DeltaCum;SyntheticIdx;OfficialIdx"
@@ -373,6 +378,99 @@ def _load_constituents() -> dict:
     return out
 
 
+# =========================================================
+# Learned weights (used when NO free-float data can be obtained from NSE)
+# =========================================================
+# The index is  I = SUM(k_i * P_i)  with fixed k_i = free_float_shares_i / divisor. Fyers delivers the official I
+# every second and we hold all 50 prices at that instant, so k can be ESTIMATED by (ridge-)least squares from the
+# stream of (prices, index) pairs. Written with relative prices x_i = P_i / p0_i, so c_i = k_i * p0_i is in index
+# points. Normal equations (A, b) are kept and saved, so every day adds data and the estimate keeps improving.
+# This is an ESTIMATE: it tracks the official value closely but is not NSE's own free-float data.
+LEARN = os.environ.get("NIFTY50_LEARN", "true").strip().lower() not in ("0", "false", "no")
+LEARN_MODE = False                                    # switched on in the wiring below when needed
+LEARN_FILENAME = "learned_weights.json"
+LEARN_FILE = os.path.join(BASE_DIR, LABEL, LEARN_FILENAME)
+LEARN_MIN_SAMPLES = int(os.environ.get("NIFTY50_LEARN_MIN_SAMPLES", "600"))
+LEARN_MAX_RMS_PCT = float(os.environ.get("NIFTY50_LEARN_MAX_RMS_PCT", "0.05"))   # accept fit if rms <= this % of index
+
+
+class Learner:
+    def __init__(self, syms):
+        self.syms = list(syms)
+        n = len(self.syms)
+        self.p0 = np.zeros(n)
+        self.A = np.zeros((n, n))
+        self.b = np.zeros(n)
+        self.n = 0
+        self.sum_y = 0.0
+        self.syy = 0.0
+        self.c = None
+        self.rms = None
+        self.accepted = False
+        self.last_solve = 0.0
+        self.last_save = time.time()
+        self.load()
+
+    def load(self):
+        try:
+            with open(LEARN_FILE) as fh:
+                d = json.load(fh)
+            if d.get("syms") != self.syms:
+                logger.warning("Nifty50 learn: saved weights are for a different stock list - starting fresh.")
+                return
+            self.p0, self.A, self.b = np.array(d["p0"]), np.array(d["A"]), np.array(d["b"])
+            self.n, self.sum_y, self.syy = int(d["n"]), float(d["sum_y"]), float(d["syy"])
+            if d.get("date") != _today():          # older days count a bit less (index rebalancing changes weights)
+                self.A *= 0.8
+                self.b *= 0.8
+                self.n = int(self.n * 0.8)
+                self.sum_y *= 0.8
+                self.syy *= 0.8
+            logger.info(f"Nifty50 learn: loaded {self.n} earlier samples from {LEARN_FILE}")
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            logger.warning(f"Nifty50 learn: could not read {LEARN_FILE} ({e}) - starting fresh.")
+
+    def save(self):
+        try:
+            os.makedirs(os.path.dirname(LEARN_FILE), exist_ok=True)
+            tmp = LEARN_FILE + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump({"syms": self.syms, "p0": self.p0.tolist(), "A": self.A.tolist(), "b": self.b.tolist(),
+                           "n": self.n, "sum_y": self.sum_y, "syy": self.syy, "date": _today()}, fh)
+            os.replace(tmp, LEARN_FILE)
+        except Exception as e:
+            logger.warning(f"Nifty50 learn: could not save weights ({e})")
+
+    def add_sample(self, prices, y: float):
+        if not (self.p0 > 0).all():
+            self.p0 = prices.copy()
+        x = prices / self.p0
+        self.A += np.outer(x, x)
+        self.b += y * x
+        self.n += 1
+        self.sum_y += y
+        self.syy += y * y
+
+    def solve(self) -> bool:
+        if self.n < LEARN_MIN_SAMPLES:
+            return False
+        m = len(self.syms)
+        y_mean = self.sum_y / self.n
+        lam = 1e-7 * float(np.trace(self.A))              # tiny ridge toward equal weights: only keeps it solvable
+        try:
+            c = np.linalg.solve(self.A + lam * np.eye(m), self.b + lam * np.full(m, y_mean / m))
+        except np.linalg.LinAlgError:
+            return False
+        c = np.clip(c, 0.0, None)
+        sse = self.syy - 2 * float(c @ self.b) + float(c @ self.A @ c)
+        self.rms = float(np.sqrt(max(sse, 0.0) / self.n))
+        self.c = c
+        self.accepted = self.rms <= LEARN_MAX_RMS_PCT / 100.0 * y_mean
+        return self.accepted
+
+
 class SyntheticNifty:
     def __init__(self, constituents: dict):
         self.c = constituents
@@ -401,6 +499,32 @@ class SyntheticNifty:
         self.bid_turnover = 0.0
         self.last_ts = (0, 0)
         self.rows = 0
+        self.learner = Learner(list(constituents)) if (LEARN_MODE and np is not None) else None
+
+    # ---------- learned weights ----------
+    def _apply_learned(self):
+        L = self.learner
+        for i, sym in enumerate(L.syms):
+            self.c[sym]["ffs"] = float(L.c[i] / L.p0[i])
+        self.weighted_sum = sum(self.c[s]["ffs"] * self.ltp[s] for s in self.c)
+        if not self.divisor:
+            logger.info(f"Nifty50 learn: weights accepted from {L.n} samples, fit error {L.rms:.2f} index points rms "
+                        f"- synthetic output starts now (approximate).")
+        self.divisor = 1.0                           # the weights already include the divisor
+
+    def _learn_step(self, y: float):
+        L = self.learner
+        if len(self.ticked) < len(self.c):
+            return                                   # need a live price for every stock
+        L.add_sample(np.array([self.ltp[s] for s in L.syms]), y)
+        now = time.time()
+        if now - L.last_solve >= 30:
+            L.last_solve = now
+            if L.solve():
+                self._apply_learned()
+        if now - L.last_save >= 300:
+            L.last_save = now
+            L.save()
 
     # ---------- divisor ----------
     def _cache_path(self):
@@ -426,7 +550,7 @@ class SyntheticNifty:
         return len(self.seen) == len(self.c)
 
     def _try_calibrate(self):
-        if self.divisor or not self.ready() or not HAS_FFS:
+        if self.divisor or not self.ready() or not HAS_FFS or LEARN_MODE:
             return
         if PREV_CLOSE and all(v > 0 for v in self.prev_close.values()):
             self.divisor = sum(self.c[s]["ffs"] * self.prev_close[s] for s in self.c) / PREV_CLOSE
@@ -448,6 +572,8 @@ class SyntheticNifty:
             v = _f(m.get("ltp"))
             if v > 0:
                 self.index_ref = v                    # always keep the latest official value
+                if self.learner is not None:
+                    self._learn_step(v)
             self._try_calibrate()
             return
         if sym not in self.c:
@@ -621,6 +747,12 @@ class SyntheticNifty:
 _constituents = _load_constituents()
 if not _constituents:
     SYN_OFF_REASON = "no constituents file and the NSE download failed: " + (FAIL_REASON or "see warnings above")
+if _constituents and not HAS_FFS and "synthetic" in OUTPUTS and LEARN and np is not None:
+    LEARN_MODE = True
+    HAS_FFS = True
+    SHARES_SOURCE = "weights LEARNED from the official index (approximate, no NSE data available)"
+    logger.warning("Nifty50 synth: no free-float data from NSE -> LEARN mode: weights are estimated from the official "
+                   "index feed. Synthetic starts after about 10-15 minutes of live data (or at once next day).")
 if _constituents and not HAS_FFS and "synthetic" in OUTPUTS:
     logger.warning("Nifty50 synth: no free_float_shares available (NSE data could not be read and the constituents "
                    "file has none) -> the SYNTHETIC output is switched off, OFFICIAL continues. Commit "
@@ -656,6 +788,11 @@ def status() -> str:
     """One line for the log: is synthetic ON, and if not, exactly why."""
     if _engine is None:
         return f"Nifty50: DISABLED - {SYN_OFF_REASON}"
+    if LEARN_MODE and "synthetic" in OUTPUTS:
+        L = _engine.learner
+        return (f"Nifty50: synthetic in LEARN mode (weights estimated from the official index; {L.n} samples so far"
+                f"{', ready' if _engine.divisor else ', collecting - synthetic starts after about ' + str(LEARN_MIN_SAMPLES) + ' samples (~10-15 min of live data)'})"
+                f" + official {'ON' if 'official' in OUTPUTS else 'off'}")
     if "synthetic" in OUTPUTS:
         return (f"Nifty50: synthetic ON ({len(_constituents)} stocks, shares from {SHARES_SOURCE}, "
                 f"divisor={'known ' + format(_engine.divisor, ',.4f') if _engine.divisor else 'calibrates when all stocks have ticked'})"
@@ -663,15 +800,26 @@ def status() -> str:
     return f"Nifty50: synthetic OFF - {SYN_OFF_REASON or 'not requested'}; official {'ON' if 'official' in OUTPUTS else 'off'}"
 
 
+def reload_learned():
+    """Call after the saved weights were restored from Drive/GitHub (they are restored after import)."""
+    if _engine is not None and _engine.learner is not None:
+        _engine.learner.load()
+        _engine.learner.last_solve = 0.0
+
+
 def stats() -> str:
     if _engine is None:
         return "nifty50 synth disabled"
     syn, off = _engine.index_price(), _engine.index_ref
+    learn_txt = ""
+    if _engine.learner is not None:
+        L = _engine.learner
+        learn_txt = f" learn(samples={L.n}, fit_rms={'%.2f' % L.rms if L.rms is not None else 'n/a'}pts, active={'yes' if _engine.divisor else 'no'})"
     drift_txt = f" drift={(syn - off) / off * 100:+.3f}%" if syn > 0 and off > 0 else ""
     waiting = [_constituents[x]["name"] for x in _constituents if x not in _engine.ticked]
     wait_txt = f" NO FEED YET for {len(waiting)}: {','.join(waiting[:12])}" if waiting else ""
     return (f"nifty50 synth: ticked={len(_engine.ticked)}/{len(_constituents)} divisor={_engine.divisor:.4f} "
-            f"synthetic={_engine.index_price():.2f} official={_engine.index_ref:.2f} outputs={'+'.join(sorted(OUTPUTS))}{drift_txt} rows={_engine.rows} "
+            f"synthetic={_engine.index_price():.2f} official={_engine.index_ref:.2f} outputs={'+'.join(sorted(OUTPUTS))}{drift_txt}{learn_txt} rows={_engine.rows} "
             f"askT={_engine.ask_turnover:,.0f} bidT={_engine.bid_turnover:,.0f}{wait_txt}")
 
 
