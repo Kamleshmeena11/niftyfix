@@ -88,6 +88,10 @@ jobs:
           NIFTY50_GH_FORMAT: raw
           # Rupee turnover divisor (1 = rupees, 100000 = lakhs, 10000000 = crores).
           NIFTY50_TURNOVER_UNIT: "1"
+          # NSE's free-float data is no longer reachable from GitHub (their API address was retired). With no
+          # free-float data the synthetic price is built from weights LEARNED from the official index feed
+          # (approximate; improves every day). Set to "false" to turn that off.
+          NIFTY50_LEARN: "true"
           # Optional: use your own constituents file instead of the NSE download
           # NIFTY50_CONSTITUENTS_CSV: nifty50_constituents.csv
         run: python collector.py
@@ -99,6 +103,7 @@ jobs:
           path: |
             data/**/*.csv
             data/*.csv
+            data/**/learned_weights.json
             !data/tcs/RawData.csv
             !data/tcs/Level2.csv
             nifty50_constituents.csv
