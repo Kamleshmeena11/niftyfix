@@ -11,6 +11,11 @@ Outputs (label "nifty50", separate from your Nifty FUTURES label "nifty"):
     data/nifty50/RawData.csv    Timestamp;Price;Bid;Ask;Volume   (Volume = turnover in rupees / TURNOVER_UNIT)
     data/nifty50/Footprint.csv  per trade: stock, ltp, ltq, side, turnover, cumulative ask/bid turnover, delta
 
+FREE-FLOAT DATA when NSE blocks the GitHub runner (it does for many cloud IPs): save NSE's page from YOUR browser,
+    https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%2050   (open nseindia.com first, then this address)
+and commit the saved text as  nifty50_snapshot.json  next to collector.py. Shares and divisor are derived from it
+and no live NSE call is needed. Re-save it after NSE's March / September rebalancing.
+
 Environment (all optional except the constituents file):
     NIFTY50_CONSTITUENTS_CSV  default "nifty50_constituents.csv", columns: symbol[,free_float_shares][,fyers_symbol]
                               If the file is missing it is built from NSE's live Nifty 50 data (free-float market cap per
@@ -93,6 +98,8 @@ _NSE_HEADERS = {
 FAIL_REASON = ""      # last reason the NSE free-float data could not be read (shown by status())
 SYN_OFF_REASON = ""   # why the synthetic output is off
 SHARES_SOURCE = "committed/hand-made file"
+SNAPSHOT_JSON = os.environ.get("NIFTY50_SNAPSHOT_JSON", "nifty50_snapshot.json")
+SNAPSHOT_DIVISOR = 0.0   # set when a saved NSE snapshot is used: divisor = SUM(ffmc) / index value of that snapshot
 HAS_FFS = True        # False when no free_float_shares are available -> synthetic price impossible
 SEED_OK = False       # True only when the file was built from today's NSE snapshot (reference prices are current)
 CSV_SOURCE_AUTO = "nse_api"        # bulk snapshot: seeds + divisor are exact and cached
@@ -119,6 +126,25 @@ def _pick(row: dict, keys) -> float:
     return 0.0
 
 
+def _parse_nse_rows(data):
+    """NSE 'equity-stockIndices' rows -> ({symbol: (ffmc, last_price)}, index_value). Raises if incomplete."""
+    idx_last, stocks = 0.0, {}
+    for row in data:
+        sym = (row.get("symbol") or "").strip().upper()
+        if sym in ("NIFTY 50", "NIFTY50"):
+            idx_last = _pick(row, ("last", "lastPrice", "ltp"))
+            continue
+        ffmc = _pick(row, ("ffmc", "freeFloatMarketCap", "ffmcap"))
+        px = _pick(row, ("lastPrice", "last", "ltp"))
+        if sym and ffmc > 0 and px > 0:
+            stocks[sym] = (ffmc, px)
+    if len(stocks) < 45 or idx_last <= 0:
+        sample = sorted(data[1].keys()) if len(data) > 1 else None
+        raise RuntimeError(f"NSE data incomplete: {len(stocks)} usable stocks of {len(data)} rows, "
+                           f"index={idx_last}; fields of a stock row: {sample}")
+    return stocks, idx_last
+
+
 def _fetch_nse_snapshot():
     """One consistent snapshot of NSE's Nifty 50 data: each stock's free-float market cap (ffmc) and last
     price, plus the index value. From it:  free_float_shares = ffmc / last price
@@ -136,20 +162,7 @@ def _fetch_nse_snapshot():
             data = r.json().get("data", [])
         except ValueError:
             raise RuntimeError(f"NSE did not return JSON (blocked?): {r.text[:120]!r}")
-        idx_last, stocks = 0.0, {}
-        for row in data:
-            sym = (row.get("symbol") or "").strip().upper()
-            if sym in ("NIFTY 50", "NIFTY50"):
-                idx_last = _pick(row, ("last", "lastPrice", "ltp"))
-                continue
-            ffmc = _pick(row, ("ffmc", "freeFloatMarketCap", "ffmcap"))
-            px = _pick(row, ("lastPrice", "last", "ltp"))
-            if sym and ffmc > 0 and px > 0:
-                stocks[sym] = (ffmc, px)
-        if len(stocks) < 45 or idx_last <= 0:
-            sample = sorted(data[1].keys()) if len(data) > 1 else None
-            raise RuntimeError(f"NSE data incomplete: {len(stocks)} usable stocks of {len(data)} rows, "
-                               f"index={idx_last}; fields of a stock row: {sample}")
+        stocks, idx_last = _parse_nse_rows(data)
         return stocks, idx_last
     except Exception as e:
         FAIL_REASON = str(e)
@@ -294,9 +307,35 @@ def _auto_file_needs_refresh() -> bool:
         return False
 
 
+def _load_saved_snapshot():
+    """A copy of NSE's live Nifty 50 page that YOU saved from your own browser (the GitHub runner is blocked by NSE).
+    It holds, at one instant, every stock's free-float market cap and price plus the index value, so
+        free_float_shares = ffmc / price      and      divisor = SUM(ffmc) / index value
+    are both known without any live NSE call. They stay valid until NSE's next rebalancing / corporate action."""
+    global FAIL_REASON, SNAPSHOT_DIVISOR, SHARES_SOURCE, HAS_FFS, SEED_OK
+    if not os.path.isfile(SNAPSHOT_JSON):
+        return None
+    try:
+        with open(SNAPSHOT_JSON, encoding="utf-8-sig") as fh:
+            doc = json.load(fh)
+        stocks, idx_last = _parse_nse_rows(doc.get("data", []))
+    except Exception as e:
+        FAIL_REASON = f"saved snapshot {SNAPSHOT_JSON} unusable: {e}"
+        logger.warning(f"Nifty50 synth: {FAIL_REASON}")
+        return None
+    SNAPSHOT_DIVISOR = sum(v[0] for v in stocks.values()) / idx_last
+    when = str(doc.get("timestamp") or datetime.fromtimestamp(os.path.getmtime(SNAPSHOT_JSON), tz=IST).strftime("%Y-%m-%d"))
+    SHARES_SOURCE = f"saved NSE snapshot ({when})"
+    HAS_FFS, SEED_OK = True, False
+    return {f"NSE:{sym}-EQ": {"name": sym, "ffs": ffmc / px, "ref": 0.0} for sym, (ffmc, px) in stocks.items()}
+
+
 def _load_constituents() -> dict:
-    """{fyers_symbol: {"name", "ffs"}}. Missing/old auto file -> rebuilt from NSE data."""
+    """{fyers_symbol: {"name", "ffs"}}. A saved snapshot wins; else the constituents file; else NSE live data."""
     global HAS_FFS, SEED_OK, SHARES_SOURCE
+    saved = _load_saved_snapshot()
+    if saved:
+        return saved
     out = {}
     exists = os.path.isfile(CONSTITUENTS_CSV) and os.path.getsize(CONSTITUENTS_CSV) > 0
     if not exists or _auto_file_needs_refresh():
@@ -356,7 +395,8 @@ class SyntheticNifty:
                     self.ltp[sym] = v["ref"]
                     self.weighted_sum += v["ffs"] * v["ref"]
                     self.seen.add(sym)
-        self.divisor = FIXED_DIVISOR or self._load_cached_divisor()
+        self.divisor = FIXED_DIVISOR or SNAPSHOT_DIVISOR or self._load_cached_divisor()
+        self._drift_checked = False
         self.ask_turnover = 0.0
         self.bid_turnover = 0.0
         self.last_ts = (0, 0)
@@ -549,6 +589,16 @@ class SyntheticNifty:
                 ghticks.publish_tick(label, f"{first_ts};{_num(price)};{_num(round(row_ask / TURNOVER_UNIT, 2))};"
                                             f"{_num(round(row_bid / TURNOVER_UNIT, 2))}")
 
+        if not self._drift_checked and synth_val > 0 and off_val > 0:
+            self._drift_checked = True
+            drift = (synth_val - off_val) / off_val * 100
+            if abs(drift) > 0.5:
+                logger.warning(f"Nifty50 synth: synthetic {synth_val} differs from official {off_val} by {drift:+.2f}% - "
+                               f"the free-float data / snapshot is probably out of date (NSE rebalanced?). "
+                               f"Save a fresh NSE snapshot.")
+            else:
+                logger.info(f"Nifty50 synth: synthetic {synth_val} vs official {off_val} ({drift:+.3f}%) - OK")
+
         # one Footprint.csv (cumulative totals + both index values for comparison), in the first output's folder
         d = os.path.join(BASE_DIR, FOOTPRINT_LABEL)
         os.makedirs(d, exist_ok=True)
@@ -616,10 +666,12 @@ def status() -> str:
 def stats() -> str:
     if _engine is None:
         return "nifty50 synth disabled"
+    syn, off = _engine.index_price(), _engine.index_ref
+    drift_txt = f" drift={(syn - off) / off * 100:+.3f}%" if syn > 0 and off > 0 else ""
     waiting = [_constituents[x]["name"] for x in _constituents if x not in _engine.ticked]
     wait_txt = f" NO FEED YET for {len(waiting)}: {','.join(waiting[:12])}" if waiting else ""
     return (f"nifty50 synth: ticked={len(_engine.ticked)}/{len(_constituents)} divisor={_engine.divisor:.4f} "
-            f"synthetic={_engine.index_price():.2f} official={_engine.index_ref:.2f} outputs={'+'.join(sorted(OUTPUTS))} rows={_engine.rows} "
+            f"synthetic={_engine.index_price():.2f} official={_engine.index_ref:.2f} outputs={'+'.join(sorted(OUTPUTS))}{drift_txt} rows={_engine.rows} "
             f"askT={_engine.ask_turnover:,.0f} bidT={_engine.bid_turnover:,.0f}{wait_txt}")
 
 
