@@ -1106,23 +1106,23 @@ def _drive_configured() -> bool:
     return all([GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN])
 
 
-_drive_service = None          # one shared client (building it every upload costs extra API calls)
+_drive_creds = None            # credentials are shared; the HTTP client is built fresh for every upload because
+                               # httplib2 clients are not thread-safe (uploads run in different worker threads)
 _drive_folder_ids = {}         # (name, parent_id) -> folder id
 _drive_file_ids = {}           # (folder_name, filename) -> file id
 
 
 def _get_drive_service():
-    global _drive_service
-    if _drive_service is None:
-        creds = Credentials(
+    global _drive_creds
+    if _drive_creds is None:
+        _drive_creds = Credentials(
             token=None,
             refresh_token=GOOGLE_REFRESH_TOKEN,
             token_uri="https://oauth2.googleapis.com/token",
             client_id=GOOGLE_CLIENT_ID,
             client_secret=GOOGLE_CLIENT_SECRET
         )
-        _drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
-    return _drive_service
+    return build("drive", "v3", credentials=_drive_creds, cache_discovery=False)
 
 
 def get_or_create_drive_folder(service, name: str, parent_id: str = None) -> str:
@@ -1196,8 +1196,8 @@ def upload_file_to_drive(local_path: str, drive_filename: str, folder_name: str)
                                f"(attempt {attempt}/4).")
                 time.sleep(pause)
                 continue
-            if isinstance(e, HttpError) and getattr(getattr(e, "resp", None), "status", 0) == 404 and attempt < max_attempts:
-                _drive_file_ids.pop(key, None)                    # remembered id is gone: look it up again
+            if isinstance(e, HttpError) and getattr(getattr(e, "resp", None), "status", 0) in (400, 404) and attempt < max_attempts:
+                _drive_file_ids.pop(key, None)                    # remembered id is gone / bad: look it up again
                 _drive_folder_ids.pop((folder_name, None), None)
                 continue
             logger.error(f"Google Drive Upload Error ({folder_name}/{drive_filename}): {e}")
