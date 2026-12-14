@@ -23,12 +23,18 @@ Environment (all optional except the constituents file):
                               (without a "source" column) is never overwritten.
                               symbol "RELIANCE" -> NSE:RELIANCE-EQ. Give fyers_symbol for odd names if needed.
     NIFTY50_DIVISOR           fixed NSE divisor. If unset it is calibrated automatically:
-    NIFTY50_PREV_CLOSE          previous close of Nifty 50 -> divisor from the stocks' prev_close_price (best), else
-                              the first live tick of NSE:NIFTY50-INDEX (subscribed for calibration only)
+    NIFTY50_PREV_CLOSE          previous close of Nifty 50 (optional manual override). If unset, the previous close is
+                              read from the NSE:NIFTY50-INDEX feed (prev_close_price) -> divisor from the stocks'
+                              prev_close_price (best: all prices are from the same instant). Only if previous closes are
+                              not available within NIFTY50_PC_WAIT_SECONDS, the first live index tick is used instead.
     NIFTY50_TURNOVER_UNIT     divide rupee turnover by this in RawData.csv (default 1)
     NIFTY50_OUTPUTS           default "synthetic,official" (both, saved in different folders); or just one of them
     NIFTY50_LABEL             folder/label of the SYNTHETIC rows, default "nifty50"
     NIFTY50_OFFICIAL_LABEL    folder/label of the OFFICIAL rows, default "nifty50_official"
+    NIFTY50_DRIFT_WARN_PCT    warn when |synthetic - official| exceeds this % (default 0.05)
+    NIFTY50_DRIFT_CHECK_SECONDS  how often the drift check runs (default 60)
+    NIFTY50_DRIFT_STRIKES     consecutive bad checks before a warning is logged (default 3)
+    NIFTY50_PC_WAIT_SECONDS   how long to wait for previous closes before using the live index (default 120)
 """
 import csv
 import json
@@ -60,6 +66,10 @@ OFFICIAL_LABEL = os.environ.get("NIFTY50_OFFICIAL_LABEL", "nifty50_official")   
 FIXED_DIVISOR = float(os.environ.get("NIFTY50_DIVISOR", "0") or 0)
 PREV_CLOSE = float(os.environ.get("NIFTY50_PREV_CLOSE", "0") or 0)
 TURNOVER_UNIT = float(os.environ.get("NIFTY50_TURNOVER_UNIT", "1") or 1)
+DRIFT_WARN_PCT = float(os.environ.get("NIFTY50_DRIFT_WARN_PCT", "0.05"))          # warn above this % difference
+DRIFT_CHECK_SECONDS = int(os.environ.get("NIFTY50_DRIFT_CHECK_SECONDS", "60"))
+DRIFT_STRIKES = int(os.environ.get("NIFTY50_DRIFT_STRIKES", "3"))                  # consecutive bad checks before warning
+PC_WAIT_SECONDS = int(os.environ.get("NIFTY50_PC_WAIT_SECONDS", "120"))            # wait this long for previous closes
 # Which outputs to write (comma list), default BOTH, each into its own folder / GitHub label:
 #   synthetic -> data/<NIFTY50_LABEL>/          Price computed from the 50 stocks on every tick (same step as turnover)
 #   official  -> data/<NIFTY50_OFFICIAL_LABEL>/ Price = live official Nifty 50 value (NSE:NIFTY50-INDEX), exact NSE price
@@ -222,7 +232,7 @@ def _download_symbols_only() -> bool:
 def _fetch_nse_per_stock():
     """Second route when the bulk snapshot is refused: ask NSE for each stock (2 small calls per stock).
     free_float_shares = ffmc / last price. The UNIT of ffmc does not matter: it is the same for all 50 stocks and
-    the divisor is calibrated from the live index later, so a common scale cancels out."""
+    the divisor is calibrated from the previous closes / live index later, so a common scale cancels out."""
     global FAIL_REASON
     from urllib.parse import quote
     syms = _nifty50_symbols()
@@ -265,7 +275,7 @@ def _save_per_stock_csv(stocks: dict):
         for sym, (ffmc, px) in sorted(stocks.items()):
             w.writerow([sym, f"{ffmc / px:.3f}", CSV_SOURCE_QUOTE, f"{px:.2f}"])
     logger.info(f"Nifty50 synth: free-float shares of {len(stocks)} stocks read from NSE (per-stock route); "
-                f"the divisor will be calibrated from the live index.")
+                f"the divisor will be calibrated from previous closes / the live index.")
 
 
 def build_manual_file() -> bool:
@@ -494,7 +504,13 @@ class SyntheticNifty:
                     self.weighted_sum += v["ffs"] * v["ref"]
                     self.seen.add(sym)
         self.divisor = FIXED_DIVISOR or SNAPSHOT_DIVISOR or self._load_cached_divisor()
-        self._drift_checked = False
+        # previous-close calibration + repeating drift check state
+        self.index_prev_close = 0.0
+        self.t0 = time.time()
+        self._pc_checked = False
+        self._last_drift_check = 0.0
+        self._drift_bad = 0
+        self._drift_ok_logged = False
         self.ask_turnover = 0.0
         self.bid_turnover = 0.0
         self.last_ts = (0, 0)
@@ -549,17 +565,45 @@ class SyntheticNifty:
     def ready(self) -> bool:
         return len(self.seen) == len(self.c)
 
+    def _prevclose_divisor(self) -> float:
+        """Divisor from previous closes: every price is from the same instant, so no timing error.
+        Index previous close = manual NIFTY50_PREV_CLOSE, else prev_close_price from the NSE:NIFTY50-INDEX feed."""
+        ref = PREV_CLOSE or self.index_prev_close
+        if ref > 0 and all(v > 0 for v in self.prev_close.values()):
+            return sum(self.c[s]["ffs"] * self.prev_close[s] for s in self.c) / ref
+        return 0.0
+
     def _try_calibrate(self):
-        if self.divisor or not self.ready() or not HAS_FFS or LEARN_MODE:
+        if not self.ready() or not HAS_FFS or LEARN_MODE:
             return
-        if PREV_CLOSE and all(v > 0 for v in self.prev_close.values()):
-            self.divisor = sum(self.c[s]["ffs"] * self.prev_close[s] for s in self.c) / PREV_CLOSE
+        pcd = self._prevclose_divisor()
+
+        if self.divisor:
+            # divisor already known (env / saved snapshot / cache): cross-check it once against previous closes
+            if pcd and not self._pc_checked:
+                self._pc_checked = True
+                diff = (self.divisor - pcd) / pcd * 100
+                if abs(diff) > DRIFT_WARN_PCT:
+                    logger.warning(f"Nifty50 synth: divisor {self.divisor:,.4f} differs from the previous-close "
+                                   f"divisor {pcd:,.4f} by {diff:+.3f}% - snapshot/cache may be stale "
+                                   f"(rebalance or corporate action?).")
+                else:
+                    logger.info(f"Nifty50 synth: divisor cross-check vs previous closes OK ({diff:+.3f}%)")
+            return
+
+        if pcd:
+            self.divisor = pcd
             logger.info(f"Nifty50 synth: divisor from previous closes = {self.divisor:.6f}")
-        elif self.index_ref > 0:
-            self.divisor = self.weighted_sum / self.index_ref
-            logger.info(f"Nifty50 synth: divisor against live Nifty {self.index_ref} = {self.divisor:.6f}")
         else:
-            return
+            # Fallback: live index. Wait until all 50 stocks have really ticked (fresh prices),
+            # or until PC_WAIT_SECONDS has passed.
+            waited = (time.time() - self.t0) > PC_WAIT_SECONDS
+            if self.index_ref > 0 and (len(self.ticked) == len(self.c) or waited):
+                self.divisor = self.weighted_sum / self.index_ref
+                logger.info(f"Nifty50 synth: divisor against live Nifty {self.index_ref} = {self.divisor:.6f} "
+                            f"(previous closes not available)")
+            else:
+                return
         self._save_divisor()
 
     def index_price(self) -> float:
@@ -574,6 +618,9 @@ class SyntheticNifty:
                 self.index_ref = v                    # always keep the latest official value
                 if self.learner is not None:
                     self._learn_step(v)
+            pcv = _f(m.get("prev_close_price"))
+            if pcv > 0:
+                self.index_prev_close = pcv
             self._try_calibrate()
             return
         if sym not in self.c:
@@ -654,6 +701,29 @@ class SyntheticNifty:
         self.bid_turnover += row_bid
         self._write(sym, px, qty + missed, side, turnover, row_ask, row_bid)
 
+    # ---------- drift check ----------
+    def _check_drift(self, synth_val: float, off_val: float):
+        """Compare synthetic vs official every DRIFT_CHECK_SECONDS. Warn only after DRIFT_STRIKES
+        consecutive bad checks, so one fast-moving second doesn't trigger it."""
+        now = time.time()
+        if synth_val <= 0 or off_val <= 0 or now - self._last_drift_check < DRIFT_CHECK_SECONDS:
+            return
+        self._last_drift_check = now
+        drift = (synth_val - off_val) / off_val * 100
+        if abs(drift) > DRIFT_WARN_PCT:
+            self._drift_bad += 1
+            if self._drift_bad % DRIFT_STRIKES == 0:
+                logger.warning(f"Nifty50 synth: DRIFT {drift:+.3f}% for {self._drift_bad} checks in a row "
+                               f"(synthetic {synth_val} vs official {off_val}). Free-float data or divisor is "
+                               f"probably stale - save a fresh NSE snapshot.")
+        else:
+            if self._drift_bad >= DRIFT_STRIKES:
+                logger.info(f"Nifty50 synth: drift back to normal ({drift:+.3f}%).")
+            self._drift_bad = 0
+            if not self._drift_ok_logged:
+                self._drift_ok_logged = True
+                logger.info(f"Nifty50 synth: synthetic {synth_val} vs official {off_val} ({drift:+.3f}%) - OK")
+
     # ---------- output ----------
     def _stamp(self):
         now = datetime.now(IST)
@@ -715,15 +785,7 @@ class SyntheticNifty:
                 ghticks.publish_tick(label, f"{first_ts};{_num(price)};{_num(round(row_ask / TURNOVER_UNIT, 2))};"
                                             f"{_num(round(row_bid / TURNOVER_UNIT, 2))}")
 
-        if not self._drift_checked and synth_val > 0 and off_val > 0:
-            self._drift_checked = True
-            drift = (synth_val - off_val) / off_val * 100
-            if abs(drift) > 0.5:
-                logger.warning(f"Nifty50 synth: synthetic {synth_val} differs from official {off_val} by {drift:+.2f}% - "
-                               f"the free-float data / snapshot is probably out of date (NSE rebalanced?). "
-                               f"Save a fresh NSE snapshot.")
-            else:
-                logger.info(f"Nifty50 synth: synthetic {synth_val} vs official {off_val} ({drift:+.3f}%) - OK")
+        self._check_drift(synth_val, off_val)
 
         # one Footprint.csv (cumulative totals + both index values for comparison), in the first output's folder
         d = os.path.join(BASE_DIR, FOOTPRINT_LABEL)
@@ -771,7 +833,7 @@ FOOTPRINT_LABEL = LABELS[0] if LABELS else LABEL
 # symbols to ADD to your existing SymbolUpdate subscription
 SYMBOLS = list(_constituents.keys())
 if ENABLED:
-    SYMBOLS.append(INDEX_SYMBOL)     # official price output + comparison column + calibration fallback
+    SYMBOLS.append(INDEX_SYMBOL)     # official price output + comparison column + previous close / calibration fallback
 
 
 def on_tick(message: dict):
@@ -795,7 +857,7 @@ def status() -> str:
                 f" + official {'ON' if 'official' in OUTPUTS else 'off'}")
     if "synthetic" in OUTPUTS:
         return (f"Nifty50: synthetic ON ({len(_constituents)} stocks, shares from {SHARES_SOURCE}, "
-                f"divisor={'known ' + format(_engine.divisor, ',.4f') if _engine.divisor else 'calibrates when all stocks have ticked'})"
+                f"divisor={'known ' + format(_engine.divisor, ',.4f') if _engine.divisor else 'calibrates from previous closes once all stocks have ticked'})"
                 f" + official {'ON' if 'official' in OUTPUTS else 'off'}")
     return f"Nifty50: synthetic OFF - {SYN_OFF_REASON or 'not requested'}; official {'ON' if 'official' in OUTPUTS else 'off'}"
 
